@@ -11,17 +11,33 @@ set "DCX_DIR=%~dp0"
 set "BACKUPDIR=%USERPROFILE%\dcx_backups"
 set "SNAPDIR=%USERPROFILE%\dcx_snapshots"
 set "PROFDIR=%USERPROFILE%\dcx_profiles"
+:: adb's own list of the phones this PC paired with; Wireless ADB only reads it.
+set "ADBKH=%USERPROFILE%\.android\adb_known_hosts.pb"
 set "PERFDIR=%USERPROFILE%\dcx_perf"
 set "LOGDIR=%USERPROFILE%\dcx_logs"
 :: DCX's own path: the command library reads its ::LIB~ lines from this file.
 set "DCX_SELF=%~f0"
 :: The console's code page before DCX switches it, digits only; every exit path puts it back.
+:: chcp and mode by their full path: System32 goes first on PATH only further down, and a PATH
+:: without it would leave them unfound.
 set "DCX_CPSTART="
-for /f "tokens=2 delims=:." %%a in ('chcp') do for /f %%b in ("%%a") do set "DCX_CPSTART=%%b"
+for /f "tokens=2 delims=:." %%a in ('%SystemRoot%\System32\chcp.com') do for /f %%b in ("%%a") do set "DCX_CPSTART=%%b"
 setlocal EnableDelayedExpansion
 if defined DCX_CPSTART for /f "eol=0 delims=0123456789" %%c in ("!DCX_CPSTART!") do set "DCX_CPSTART="
-chcp 65001 > nul
-mode 100,37
+%SystemRoot%\System32\chcp.com 65001 > nul
+:: The window becomes 100x37 only in a classic console, which holds 300 lines or more. Windows
+:: Terminal and other pseudo-console hosts hold just the rows they show and ignore a size request:
+:: mode would only make the hidden console disagree with the tab, so screens taller than the tab
+:: land rows off (the logo animation drew over the menu). Those keep their size.
+set "DCX_NOMODE="
+set "_conl="
+for /f "tokens=1,* delims=:" %%a in ('%SystemRoot%\System32\mode.com con 2^>nul') do if not defined _conl for /f "tokens=1" %%c in ("%%b") do (
+    set "_conl=%%c"
+    for /f "delims=0123456789" %%d in ("%%c") do set "_conl="
+)
+if defined _conl if !_conl! LSS 300 set "DCX_NOMODE=1"
+set "_conl="
+if not defined DCX_NOMODE %SystemRoot%\System32\mode.com 100,37
 title DCX Menu
 :: ESC and colour codes must be defined before anything prints in colour.
 for /F %%a in ('echo prompt $E ^| cmd') do set "ESC=%%a"
@@ -54,6 +70,8 @@ set "PATH=!SystemRoot!\System32;!PATH!"
 :: on quoted, since ; separates PATH entries and cmd reads a quoted entry as one.
 if exist adb.exe if "!CD:;=!"=="!CD!" set "PATH=!CD!;!PATH!"
 if exist adb.exe if not "!CD:;=!"=="!CD!" set "PATH="!CD!";!PATH!"
+:: How DCX reads a line of adb devices: split at the TAB before the state (_adbtok).
+call :_adbtok
 :: Verify ADB is available
 adb version > nul 2>&1
 if %errorlevel% neq 0 (
@@ -80,6 +98,8 @@ if !_sid_n! LSS 100 if exist "!TEMP!\dcx_!DCX_SID!" goto _sid_new
 
 :_sid_done
 set "DCX_TMP=!TEMP!\dcx_!DCX_SID!"
+:: The logo glitches while the splash or a menu waits. :_anim_init decides once per window.
+call :_anim_init
 :: Full path of the adb.exe in use: generated backup and undo files embed it, as they run elsewhere.
 call :_resolve_adb
 call :logo
@@ -89,7 +109,9 @@ echo                         %y%A Restart Is Required If Something Is Misbehavin
 echo.
 echo.
 echo                                  %w%Press Any Button To Continue
+if defined _AN call :_anim_go
 pause > nul
+if defined _AN call :_anim_stop
 title Connecting . . .
 adb start-server > nul 2>&1
 
@@ -98,11 +120,21 @@ adb start-server > nul 2>&1
 echo.
 echo [%b%i%w%] Waiting for an authorised device (max 10s)...
 set "DEVICE_OK=0"
+set "_wdsdone="
 for /l %%i in (1,1,10) do (
     if "!DEVICE_OK!"=="0" (
-        for /f "skip=1 tokens=1,2" %%a in ('adb devices ^<nul') do (
-            if "%%b"=="device" set "DEVICE_OK=1"
+        set "_wds="
+        for /f "skip=1 %ADBTOK%" %%a in ('adb devices ^<nul') do (
+            if "%%b"=="device" (
+                set "_wdsp="
+                for /f "tokens=2" %%s in ("%%a") do set "_wdsp=1"
+                if defined _wdsp (set "_wds=1") else set "DEVICE_OK=1"
+            )
+            if "%%c"=="device" set "_wds=1"
         )
+        rem A phone listed only under a name it announced twice holds a space and cannot be the
+        rem target: connect it at its ip:port once, and the next look sees that connection.
+        if "!DEVICE_OK!"=="0" if defined _wds if not defined _wdsdone set "_wdsdone=1" & call :_wa_dupfix
         if "!DEVICE_OK!"=="0" timeout /t 1 /nobreak > nul
     )
 )
@@ -126,9 +158,11 @@ if "%DEVICE_OK%"=="0" (
         exit /b
     )
     if errorlevel 2 goto startup_wait
-    rem Wireless path skips the probe: safe SDK/MODEL defaults; :wadb_back re-runs :detect_device.
+    rem Wireless path skips the probe: safe SDK/MODEL defaults; leaving the hub runs :detect_device.
     set "SDK=0"
     set "MODEL=(not connected yet)"
+    rem From here, B with no phone comes back to this screen, and a paired phone starts DCX by itself.
+    set "_wvstart=1"
     goto wirelessadb
 )
 rem  Pick the target device before any adb shell runs: with two attached, every call would fail.
@@ -138,17 +172,24 @@ goto detect_device
 
 :pick_device
 :: Sets ANDROID_SERIAL, which every later adb call inherits, asking when more than one device is
-:: attached - Enable over USB lists the same phone twice. Returns 1 when nothing is attached.
-:: Clear the last run's arrays first so a stale entry cannot outlive its list.
+:: attached - T in Wireless ADB lists the same phone twice. Returns 1 when nothing usable is attached.
+:: A serial becomes the target only if it is plain text - letters, digits and ._:-[] - since DCX hands
+:: it to adb -s unquoted and writes it into backup files; _pd_bad counts the others. adb's lines are
+:: read with delayed expansion off. Clear the last run's arrays first so a stale entry cannot outlive
+:: its list.
 for /f "delims==" %%v in ('set _pd_s[ 2^>nul') do set "%%v="
 for /f "delims==" %%v in ('set _pd_d[ 2^>nul') do set "%%v="
-set "_pd_n=0"
-for /f "skip=1 tokens=1,2,*" %%a in ('adb devices -l ^<nul 2^>nul') do (
-    if "%%b"=="device" (
-        set /a _pd_n+=1
-        set "_pd_s[!_pd_n!]=%%a"
-        set "_pd_d[!_pd_n!]=%%c"
-    )
+:: A phone listed only under a name it announced twice holds a space and is left out below:
+:: connect it at its ip:port first, which is listed.
+call :_wa_dupseen && call :_wa_dupfix
+set "_pd_n=0" & set "_pd_bad=0"
+call :_pd_read >nul
+:: The models are for the rows only: without the scratch folder the rows go without.
+if exist "!DCX_TMP!\" call :_pd_models >nul
+if !_pd_bad! GTR 0 if !_pd_n! LSS 2 (
+    echo.
+    echo  [%b%i%w%] Not used: !_pd_bad! device^(s^) with a serial DCX cannot hand to adb safely.
+    timeout /t 2 /nobreak > nul
 )
 if "%_pd_n%"=="0" (
     set "ANDROID_SERIAL="
@@ -169,7 +210,8 @@ echo.
 for /l %%i in (1,1,%_pd_n%) do call :_pd_row %%i
 echo.
 echo  If one entry is USB and another is Wi-Fi with the same model, that is the SAME
-echo  phone reached two ways - either works, and "Enable over USB" leaves it like this.
+echo  phone reached two ways - either works, and T in Wireless ADB leaves it like this.
+if !_pd_bad! GTR 0 echo  Not listed: !_pd_bad! more device^(s^) with a serial DCX cannot hand to adb safely.
 echo.
 set "_pd_c=" & set /p _pd_c="Device number >> "
 call :_noin _pd_c || goto dcx_noinput
@@ -197,14 +239,86 @@ set "_hdr_suffix=   via USB"
 call :_wifi_ser ANDROID_SERIAL && set "_hdr_suffix=   via Wi-Fi"
 exit /b
 
+:_pd_read
+:: adb devices, split at the TAB before the state (_adbtok), each line read with delayed expansion off
+:: into _pd_take, whose errorlevel says what it is; a kept serial has passed its check, so the
+:: loop's own copy of it is safe. Called with >nul, and the harmless first line and adb's header
+:: are read too, so the body's first line is never one too long for set, which would end the
+:: loop (_wh_routes).
+for /f "%ADBTOK%" %%a in ('echo ::^& adb devices ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_px1=%%a"
+    set "_px2=%%b"
+    set "_px3=%%c"
+    call :_pd_take
+    endlocal
+    if !errorlevel! EQU 0 (set /a _pd_n+=1 & set "_pd_s[!_pd_n!]=%%a") else if !errorlevel! EQU 2 set /a _pd_bad+=1
+)
+exit /b
+
+:_pd_take
+:: _px1.._px3 = one line of adb devices, delayed expansion off. errorlevel 0: state device and a
+:: plain serial, letters, digits and ._:-[] up to 90 characters; 2: state device and any other
+:: serial; 1: anything else.
+setlocal EnableDelayedExpansion
+:: Read without a TAB to split at, a serial holding a space leaves more than two words: never kept.
+if defined _px3 if "!_px2!"=="device" (endlocal & exit /b 2)
+if defined _px3 if "!_px3!"=="device" (endlocal & exit /b 2)
+if defined _px3 (endlocal & exit /b 1)
+if not "!_px2!"=="device" (endlocal & exit /b 1)
+if not defined _px1 (endlocal & exit /b 2)
+if not "!_px1:~90!"=="" (endlocal & exit /b 2)
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-[]" %%c in ("!_px1!a") do (endlocal & exit /b 2)
+endlocal
+exit /b 0
+
+:_pd_models
+:: adb devices -l into _pd_model the same way, called with >nul; the models reach pd_d.txt by its
+:: own redirect.
+type nul >"!DCX_TMP!\pd_d.txt"
+for /f "tokens=1,*" %%a in ('echo ::^& adb devices -l ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_px1=%%a"
+    set "_px2=%%b"
+    call :_pd_model
+    endlocal
+)
+for /f "usebackq tokens=1,2" %%a in ("!DCX_TMP!\pd_d.txt") do if not defined _pd_d[%%a] set "_pd_d[%%a]=%%b"
+exit /b
+
+:_pd_model
+:: _px1 = the first word of an adb devices -l line, _px2 the rest, delayed expansion off. For a serial
+:: _pd_take kept, in state device, writes "<index> <model>" to pd_d.txt. adb pads the serial to 22
+:: columns, then writes the state and one space before its fields, so the line of a short serial
+:: with a space in it, whose state does not follow its first word, names no kept serial. Checked
+:: before the model is taken out of the rest, so the split copies no ! into a set.
+setlocal EnableDelayedExpansion
+if not defined _px2 (endlocal & exit /b)
+if not "!_px2:~0,7!"=="device " (endlocal & exit /b)
+if "!_px2:~7,1!"==" " (endlocal & exit /b)
+set "_pxi="
+for /l %%i in (1,1,!_pd_n!) do if "!_pd_s[%%i]!"=="!_px1!" set "_pxi=%%i"
+if not defined _pxi (endlocal & exit /b)
+set "_pxm=!_px2:* model:=!"
+if "!_pxm!"=="!_px2!" (endlocal & exit /b)
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:- " %%c in ("!_pxm!a") do (endlocal & exit /b)
+for /f "tokens=1" %%m in ("!_pxm!") do set "_pxm=%%m"
+if not "!_pxm::=!"=="!_pxm!" (endlocal & exit /b)
+>>"!DCX_TMP!\pd_d.txt" echo !_pxi! !_pxm:~0,40!
+endlocal
+exit /b
+
 :_pd_row
-:: %1 = index. Labels the transport so a USB/Wi-Fi pair of the same phone is obvious.
+:: %1 = index. Labels the transport so a USB/Wi-Fi pair of the same phone is obvious; the model
+:: adb gave, its _ shown as a space.
 set "_pd_i=%~1"
 set "_pd_via=USB  "
 :: Wi-Fi when the serial holds a colon, tested in this shell: a findstr pipe re-parses phone text.
 set "_pd_x=!_pd_s[%_pd_i%]!"
 call :_wifi_ser _pd_x && set "_pd_via=Wi-Fi"
-echo     %g%[%w%%_pd_i%%g%]%w% !_pd_via!  !_pd_s[%_pd_i%]!   !_pd_d[%_pd_i%]!
+set "_pd_m=!_pd_d[%_pd_i%]!"
+if defined _pd_m set "_pd_m=!_pd_m:_= !"
+echo     %g%[%w%%_pd_i%%g%]%w% !_pd_via!  !_pd_s[%_pd_i%]!   !_pd_m!
 exit /b
 
 :detect_device
@@ -226,6 +340,12 @@ if not defined SDK set "SDK=0"
 call :_hdr_via
 call :_dd_line
 call :_ra_startup
+:: Leftovers that break a feature: checked once per phone boot and shown here, since the main menu
+:: has no line to spare. On the read just made, F opens the fix list (Shell and tools 7) and F with
+:: a line's number that line's card: _hb_go is F or the card's number.
+call :_hb_startup
+if "!_hb_go!"=="F" (set "_fx_from=menu" & set "_fxrc=0" & goto fixlib_show)
+if defined _hb_go (set "_fx_from=menu" & set "_fxrc=0" & goto fx_c!_hb_go!)
 timeout /t 1 /nobreak > nul
 goto menu
 
@@ -249,13 +369,10 @@ call :logo
 echo          ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 call :_uptime
 if defined _upt echo           [%g%+%w%]Uptime: !_upt!
-:: Read cpucheck late, never with a percent read: dumpsys prints the phone's text.
-set "cpucheck=N/A"
-for /f "tokens=2 delims=:" %%i in ('adb shell dumpsys cpuinfo ^<nul 2^>nul ^| findstr /C:"Load:"') do set "cpucheck=%%i"
-for /f "delims=" %%a in ("!cpucheck!") do set "cpucheck=%%a"
-echo           [%g%+%w%]!cpucheck! LOAD
+call :_cpu_line
 echo          ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
-echo.
+:: 29 lines and the prompt: the menu fits Windows Terminal's default 30-row tab whole, so its logo
+:: animates there. A line added here scrolls the logo's top off in such a tab.
 echo.
 echo                           %r%Gaming%w%         %gold%Battery%w%   %g%Optimize Android%w%
 echo                             [1]            [2]            [3]
@@ -263,21 +380,20 @@ echo.
 echo                            %d%Auto%w%       %d%CheckSetting%w%      %d%Tweaks%w%
 echo                             [4]            [5]            [6]
 echo.
-echo.
 echo                           %b%Reboot%w%          %b%Exit%w%       %b%Shell ^& Tools%w%
 echo                             [7]            [8]            [9]
-echo.
 echo.
 echo                          %m%Benchmark%w%        %m%Backup%w%         %b%Restore%w%
 echo                             [10]           [11]           [12]
 echo.
 echo                         %gold%Wireless ADB%w%     %gold%App Mgr%w%     %gold%Settings Tools%w%
 echo                             [13]           [14]           [15]
-echo.
 
 :menu_ask
 :: Empty or invalid input re-prompts without a redraw, so a phantom empty line cannot re-run probes.
+if defined _AN call :_anim_go
 set "kb=" & set /p kb="                            Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin kb || goto dcx_noinput
 if not defined kb goto menu_ask
 if "!kb!"=="1" goto Gaming
@@ -297,6 +413,99 @@ if "!kb!"=="14" goto appmgr
 if "!kb!"=="15" goto settools
 goto menu_ask
 :: ===================================================================
+:: Logo animation: the logo glitches sideways while the splash, the main menu or a menu it opens
+:: waits for input. Kept beside the main menu: a call scans the file forward from the caller,
+:: and each prompt makes two; from another menu the scan wraps round the file, about 20 ms a
+:: call. Nothing here prints, reads input or moves the cursor; the code page goes to 437 while the
+:: animator's PowerShell starts (see _anim_go).
+:: ===================================================================
+:_anim_init
+:: Sets _AN, this window's animation folder, or leaves it undefined: animation off. Off when
+:: DCX_NOANIM is set, the PC has one logical processor, or the folder cannot be made. It sits beside
+:: DCX_TMP, not in it, so clearing DCX_TMP never waits on the animator.
+set "_AN="
+if defined DCX_NOANIM exit /b
+set /a "_ancpu=NUMBER_OF_PROCESSORS+0" 2>nul
+if !_ancpu! LSS 2 exit /b
+:: A window closed with X, or ended by Ctrl+C in a prompt kept open, leaves its folder: remove those
+:: dated before today (forfiles /d compares dates, not hours). A live window from then makes its own
+:: again at its next prompt. From inside the folder: /p "R:\" ends in an escaped quote and fails; with
+:: no TEMP at all, pushd would stay in this folder.
+if defined TEMP pushd "!TEMP!" 2>nul && (forfiles /m dcx_anim_* /d -1 /c "cmd /c if @isdir==TRUE rd /s /q @path" >nul 2>&1 & popd)
+set "_AN=!TEMP!\dcx_anim_!DCX_SID!"
+md "!_AN!" >nul 2>&1
+if not exist "!_AN!\" set "_AN="
+set "_AG=0"
+exit /b
+
+:_anim_go
+:: Before a prompt: round _AG goes into go, and the animator starts unless it is alive or
+:: starting - once per window, again only after it ended itself for lack of prompts. A start
+:: that never comes up, or ends on an error, leaves starting behind: one try per window.
+:: The animator is one quiet low-priority PowerShell sharing this console. It finds the logo on
+:: screen from :logo's own echo lines and writes the glitch into the cells around it with
+:: RawUI.SetBufferContents: no cursor move, no input read, no console mode change. It draws only
+:: between go and the matching sN, holds still after 3 minutes of one prompt, ends after 5
+:: minutes without one or as soon as this cmd is gone, and does nothing in a remote session.
+if not exist "!_AN!\" md "!_AN!" >nul 2>&1
+if not exist "!_AN!\" set "_AN=" & exit /b
+set /a _AG+=1
+>"!_AN!\go" echo !_AG!
+if exist "!_AN!\alive" exit /b
+if exist "!_AN!\starting" exit /b
+type nul >"!_AN!\starting"
+:: PowerShell's start-up switches a classic console to a raster font if the code page is 65001
+:: then, and the box lines turn into ?. It starts at 437 (the prompt is plain ASCII), and
+:: _anim_stop goes back to 65001 once it is up.
+chcp 437 >nul <nul
+set "_ancp=!_AG!"
+set "DCX_AN_DIR=!_AN!"
+set "DCX_AN_GEN=!_AG!"
+start "" /b /low powershell -NoProfile -NonInteractive -Command "$d=$env:DCX_AN_DIR;if (-not $d){exit};$g0=0;[void][int]::TryParse($env:DCX_AN_GEN,[ref]$g0);try{[IO.File]::WriteAllText($d+'\u'+$g0,'')}catch{};function AnHold($p){return New-Object IO.FileStream($p,[IO.FileMode]::CreateNew,[IO.FileAccess]::Write,[IO.FileShare]::ReadWrite,1,[IO.FileOptions]::DeleteOnClose)};try{$alive=AnHold ($d+'\alive')}catch{exit};$fgo=$d+'\go';$fq=$d+'\quit';$pp=$null;$fw=$null;try{$fw=New-Object IO.FileSystemWatcher $d;$fw.EnableRaisingEvents=$true}catch{$fw=$null};function AnWait($ms){if ($null -ne $fw){[void]$fw.WaitForChanged([IO.WatcherChangeTypes]::All,[int]$ms)}else{[Threading.Thread]::Sleep([int]$ms)}};function AnGone{return [IO.File]::Exists($fq) -or (($null -ne $pp) -and $pp.HasExited)};$buf=New-Object byte[] 16;function AnRead{if (-not [IO.File]::Exists($fgo)){return -1};$v=-1;try{$s=[IO.File]::Open($fgo,'Open','Read','ReadWrite, Delete');try{$n=$s.Read($buf,0,16)}finally{$s.Dispose()};$t=0;if ([int]::TryParse([Text.Encoding]::ASCII.GetString($buf,0,$n).Trim(),[ref]$t)){$v=$t}}catch{};return $v};$CC=@{};function AnCell([char]$ch,[ConsoleColor]$fg,[ConsoleColor]$bg){$k=([int]$ch -shl 8) -bor ([int]$fg -shl 4) -bor [int]$bg;$c=$CC[$k];if ($null -eq $c){$c=New-Object Management.Automation.Host.BufferCell($ch,$fg,$bg,'Complete');$CC[$k]=$c};return $c};function AnSame{$nw=$ui.GetBufferContents($rect);for ($i=0;$i -lt $ay.Count;$i++){if ($nw[$ay[$i],$ax[$i]].Character -ne $lw[$ay[$i],$ax[$i]].Character){return $false}};return $true};function AnShift{if ([Object]::ReferenceEquals($lw,$base)){return};$q=$rect;$q.Top--;$q.Bottom--;if ($q.Top -lt 0){return};$nw=$ui.GetBufferContents($q);for ($i=0;$i -lt $ay.Count;$i++){if ($nw[$ay[$i],$ax[$i]].Character -ne $lw[$ay[$i],$ax[$i]].Character){return}};$o=$org;$o.Y--;$ui.SetBufferContents($o,$base)};function AnRun($g){try{$run=AnHold ($d+'\r'+$g)}catch{return};try{$sg=$d+'\s'+$g;if ([IO.File]::Exists($sg) -or (AnGone)){return};$cy=$ui.CursorPosition.Y;$W=$ui.BufferSize.Width;$H=$ui.WindowSize.Height;$top=$ui.WindowPosition.Y;$all=$ui.GetBufferContents((New-Object Management.Automation.Host.Rectangle(0,$top,($W - 1),($top+$H - 1))));$n=$T.Count;$r=-1;for ($y=0;$y -le $H - $n;$y++){if ($all[$y,$k0].Character -ne $c0){continue};$ok=$true;for ($i=0;$ok -and ($i -lt $n);$i++){$s=$T[$i];if ($s.Length -gt $W){$ok=$false;break};for ($x=0;$x -lt $s.Length;$x++){$ch=$all[($y+$i),$x].Character;if ($s[$x] -ne $sp){if ($ch -ne $s[$x]){$ok=$false;break}}elseif (($ch -ne $sp) -and ($FXC.IndexOf($ch) -lt 0)){$ok=$false;break}}};if ($ok){$r=$y}};if ($r -lt 0){return};$x0=[Math]::Max(0,$lc - 6);$x1=[Math]::Min([Math]::Min($W - 1,$rc+6),$x0+250);$y0=[Math]::Max(0,$r - 0);$y1=[Math]::Min($H - 1,$r+$n - 1+0);$bw=$x1 - $x0+1;$bh=$y1 - $y0+1;if (($top+$y0 -lt 1) -and ($ui.CursorPosition.Y -ge $top+$H - 1)){return};$rect=New-Object Management.Automation.Host.Rectangle($x0,($top+$y0),$x1,($top+$y1));$org=New-Object Management.Automation.Host.Coordinates($x0,($top+$y0));$base=$ui.GetBufferContents($rect);$isL=New-Object 'bool[,]' $bh,$bw;$ay=New-Object Collections.Generic.List[int];$ax=New-Object Collections.Generic.List[int];for ($by=0;$by -lt $bh;$by++){$ty=$y0+$by - $r;$la=-1;$cnt=@{};$q=$null;if ($x0 -gt 0){$q=$all[($y0+$by),($x0 - 1)]};for ($bx=0;$bx -lt $bw;$bx++){$tc=$sp;if (($ty -ge 0) -and ($ty -lt $n) -and ($x0+$bx -lt $T[$ty].Length)){$tc=$T[$ty][$x0+$bx]};$c=$base[$by,$bx];if ($tc -ne $sp){$isL[$by,$bx]=$true;$cnt[[int]$c.ForegroundColor]+=1;if ($la -lt 0){$ay.Add($by);$ax.Add($bx)};$la=$bx}elseif ($c.Character -ne $sp){if ($FXC.IndexOf($c.Character) -lt 0){return};if ($null -ne $q){$c=$q};$base[$by,$bx]=AnCell $sp $c.ForegroundColor $c.BackgroundColor}};if ($la -ge 0){$ay.Add($by);$ax.Add($la);$mf=-1;$mv=0;foreach ($e in $cnt.GetEnumerator()){if ($e.Value -gt $mv){$mv=$e.Value;$mf=$e.Key}};for ($bx=0;$bx -lt $bw;$bx++){$c=$base[$by,$bx];if ($isL[$by,$bx] -and ([int]$c.ForegroundColor -ne $mf)){$base[$by,$bx]=AnCell $c.Character $mf $c.BackgroundColor}}}};$bg=$base[0,0].BackgroundColor;$lw=$base;$rnd=New-Object Random;$sw=[Diagnostics.Stopwatch]::StartNew();$live=$true;$tint=@{};$shade=@{};for ($by=0;$by -lt $bh;$by++){for ($bx=0;$bx -lt $bw;$bx++){if ($isL[$by,$bx]){$c=$base[$by,$bx];$tint[($by -shl 8) -bor $bx]=@((AnCell $c.Character 'Cyan' $c.BackgroundColor),(AnCell $c.Character 'Red' $c.BackgroundColor));$shade[($by -shl 8) -bor $bx]=@((AnCell $nz[0] $c.ForegroundColor $c.BackgroundColor),(AnCell $nz[1] $c.ForegroundColor $c.BackgroundColor),(AnCell $nz[2] $c.ForegroundColor $c.BackgroundColor))}}};while ($live){$until=$sw.ElapsedMilliseconds+800+$rnd.Next(1800);while (($sw.ElapsedMilliseconds -lt $until) -and -not ([IO.File]::Exists($sg) -or (AnGone))){AnWait ($until - $sw.ElapsedMilliseconds)};if ([IO.File]::Exists($sg) -or (AnGone) -or ($sw.Elapsed.TotalSeconds -gt 180) -or ($ui.CursorPosition.Y -ne $cy)){break};$nf=2+$rnd.Next(4);for ($f=0;$f -lt $nf;$f++){if ($ui.CursorPosition.Y -ne $cy){break};if (-not (AnSame)){$live=$false;break};$wk=$base.Clone();if ($f -lt $nf - 1){$ns=1+$rnd.Next(2);for ($s=0;$s -lt $ns;$s++){$ra=$rnd.Next($bh);$rb=[Math]::Min($bh - 1,$ra+$rnd.Next(2));$dx=(1+$rnd.Next(4)) * (1 - 2 * $rnd.Next(2));$tn=$rnd.Next(5) - 3;for ($yy=$ra;$yy -le $rb;$yy++){for ($xx=0;$xx -lt $bw;$xx++){$sx=$xx - $dx;if (($sx -lt 0) -or ($sx -ge $bw)){$wk[$yy,$xx]=$base[$yy,0]}elseif (($tn -ge 0) -and $isL[$yy,$sx]){$wk[$yy,$xx]=$tint[($yy -shl 8) -bor $sx][$tn]}else{$wk[$yy,$xx]=$base[$yy,$sx]}}}};if ($rnd.Next(3) -eq 0){$m=2+$rnd.Next(4);for ($s=0;$s -lt $m;$s++){$yy=$rnd.Next($bh);$xx=$rnd.Next($bw);if ($isL[$yy,$xx]){$wk[$yy,$xx]=$shade[($yy -shl 8) -bor $xx][$rnd.Next(3)]}}}};if ([IO.File]::Exists($sg)){break};$ui.SetBufferContents($org,$wk);$lw=$wk;AnWait (40+$rnd.Next(60));if ([IO.File]::Exists($sg)){break}};if ($live -and -not (AnSame)){$live=$false};if (-not $live){AnShift}elseif (-not [Object]::ReferenceEquals($lw,$base)){$ui.SetBufferContents($org,$base);$lw=$base}}}catch{}finally{$run.Dispose()}};$last=$g0 - 1;$why='error';try{$gs=[Microsoft.Win32.Registry]::GetValue('HKEY_LOCAL_MACHINE\SYSTEM\CurrentControlSet\Control\Terminal Server','GlassSessionId',$null);if (($null -ne $gs) -and ([int]$gs -ne [Diagnostics.Process]::GetCurrentProcess().SessionId)){exit};try{$pp=[Diagnostics.Process]::GetProcessById(([wmi]('Win32_Process.Handle='+[char]39+$PID+[char]39)).ParentProcessId);[void]$pp.HasExited}catch{$pp=$null};$ui=$Host.UI.RawUI;$src=[IO.File]::ReadAllLines($env:DCX_SELF,[Text.Encoding]::UTF8);$k=[Array]::IndexOf($src,':logo')+1;$T=New-Object Collections.Generic.List[string];$pc=[string][char]37;while (($k -gt 0) -and ($k -lt $src.Length) -and -not ($src[$k].StartsWith('goto ') -or $src[$k].StartsWith('exit '))){if ($src[$k].StartsWith('echo ')){$T.Add(($src[$k].Substring(5) -replace ('['+$pc+'][a-z0-9]+['+$pc+']'),''))};$k++};if ($T.Count -lt 1){exit};$sp=[char]32;$lc=9999;$rc=0;foreach ($s in $T){$f=$s.Length - $s.TrimStart().Length;if ($f -lt $lc){$lc=$f};if ($s.Length - 1 -gt $rc){$rc=$s.Length - 1}};$k0=$T[0].Length - $T[0].TrimStart().Length;if ($k0 -ge $T[0].Length){exit};$c0=$T[0][$k0];$nz=[string][char]0x2593+[char]0x2592+[char]0x2591;$FXC='|:._'+$nz;try{[IO.File]::Delete($d+'\starting')}catch{};$idle=[Diagnostics.Stopwatch]::StartNew();while (-not (AnGone)){$g=AnRead;if ($g -gt $last){$last=$g;AnRun $g;$idle.Restart()}elseif ($idle.Elapsed.TotalSeconds -gt 300){$why='idle';break};AnWait 1000};if (($why -ne 'idle') -and ($null -ne $pp) -and $pp.HasExited){$why='gone'}}catch{}finally{$quit=[IO.File]::Exists($fq) -or ($why -eq 'gone');if (($why -eq 'error') -and -not $quit){try{[IO.File]::WriteAllText($d+'\starting','')}catch{}};if ($null -ne $fw){try{$fw.Dispose()}catch{}};$alive.Dispose();if ($quit){$hi=[Math]::Max($last,(AnRead));foreach ($f in 'go','starting','quit'){try{[IO.File]::Delete($d+'\'+$f)}catch{}};for ($i=1;$i -le $hi;$i++){foreach ($f in 's','u'){try{[IO.File]::Delete($d+'\'+$f+$i)}catch{}}};try{[IO.Directory]::Delete($d)}catch{}}}" <nul >nul 2>&1
+set "DCX_AN_DIR="
+set "DCX_AN_GEN="
+exit /b
+
+:_anim_stop
+:: Right after the prompt, before anything prints: sN asks the animator to put the logo back and
+:: let go; rN exists while it may still draw. It answers within milliseconds; the wait gives up
+:: after about a third of a second.
+if exist "!_AN!\" type nul >"!_AN!\s!_AG!"
+call :_anim_wait r!_AG!
+if defined _ancp call :_anim_cp
+exit /b
+
+:_anim_wait
+:: Returns once the named file is gone from the animation folder, or after 3000 looks.
+for /l %%i in (1,1,3000) do if not exist "!_AN!\%~1" exit /b 0
+exit /b 1
+
+:_anim_cp
+:: Back to code page 65001 once the animator started in round _ancp is up: it makes u<round>
+:: first thing, and a switch before that still flips the font. Looks for about 0.3 s, then
+:: waits up to 4 s more in 1 s steps - only when a key comes before PowerShell is up.
+set "_anu=!_AN!\u!_ancp!"
+set "_ancp="
+if defined _AN call :_anim_seen || for /l %%n in (1,1,4) do if not exist "!_anu!" ping -n 2 127.0.0.1 >nul
+chcp 65001 >nul <nul
+set "_anu="
+exit /b
+
+:_anim_seen
+:: Returns 0 once _anu exists, 1 after 3000 looks.
+for /l %%i in (1,1,3000) do if exist "!_anu!" exit /b 0
+exit /b 1
+
+:_anim_quit
+:: On exit: quit ends the animator, which removes the folder on its way out. DCX removes it only
+:: once it has claimed the name alive as a folder: an animator still starting then cannot take it
+:: and ends at once, and one that holds alive keeps its quit.
+if exist "!_AN!\" type nul >"!_AN!\quit"
+call :_anim_wait alive
+md "!_AN!\alive" 2>nul && rd /s /q "!_AN!" >nul 2>&1
+set "_AN="
+exit /b
+:: ===================================================================
 :: Backup / Restore: Backup writes the current value of every DCX-managed key into a stand-alone,
 :: editable .bat in dcx_backups. Restore calls it, checks its exit code and that the device stayed.
 :: ===================================================================
@@ -311,10 +520,9 @@ for /f "delims=" %%d in ('adb get-state 2^>nul') do set "_dvst=%%d"
 if /i not "%_dvst%"=="device" (
     echo  %r%No device connected - backup refused.%w%
     echo.
-    echo  Backup reads the CURRENT value of every key DCX manages. A key the device
-    echo  does not answer for is indistinguishable from one that is genuinely unset,
-    echo  and unset is recorded as "delete this on restore". Writing that file now
-    echo  would hand you a backup that erases your settings instead of restoring them.
+    echo  Backup reads the CURRENT value of every key DCX manages. With no phone
+    echo  answering, every read would be skipped and the file would hold nothing to
+    echo  restore, so none is written.
     echo.
     echo  Reconnect the device ^(check: adb devices^) and try again.
     echo.
@@ -336,9 +544,10 @@ echo    !BAKFILE!
 echo.
 :: Build the restore script: each captured value becomes a put or setprop line, unset a delete.
 :: In the block below a literal close paren takes one caret; two leave it bare and end the block.
+:: The date is read late: a ")" in the PC's short-date format would end the block the same way.
 call :_bk_write_adb_boot BAKFILE
 (
-    echo :: DCX Settings Backup created %date% %time%
+    echo :: DCX Settings Backup created !date! !time!
     echo :: Stand-alone restore - same device connected. Edit to skip keys.
     echo :: Labels BEFORE :dcx_main so restore lines stay in :dcx_main.
     echo :: Every restore line goes through :dcx_do ^(counts OK/FAIL^).
@@ -399,8 +608,18 @@ call :_bk_capture_all BAKFILE
 :: Close :dcx_main. The helpers sit above :dcx_main, so this append stays inside the restore body.
 >>"!BAKFILE!" echo goto :dcx_report
 :: Require a real restore line, not just a file: a blocked folder makes every append fail silently.
-set "_bkok=0"
-if exist "!BAKFILE!" findstr /b /c:"call :dcx_do" "!BAKFILE!" >nul 2>&1 && set "_bkok=1"
+set "_bkok=0" & set "_bkskip="
+if exist "!BAKFILE!" (findstr /b /c:"call :dcx_do" <"!BAKFILE!") >nul 2>&1 && set "_bkok=1"
+:: Skip lines but no restore line: the file was written, so the phone, not the folder, failed.
+if "%_bkok%"=="0" if exist "!BAKFILE!" (findstr /b /c:":: DCX_SKIP" <"!BAKFILE!") >nul 2>&1 && set "_bkskip=1"
+if defined _bkskip (
+    del "!BAKFILE!" >nul 2>&1
+    echo  %r%Backup FAILED%w% - the phone stopped answering, so not one value was captured.
+    echo  The empty file was deleted. Check the connection ^(adb devices^) and try again.
+    echo.
+    pause > nul
+    goto menu
+)
 if "%_bkok%"=="0" (
     echo  %r%Backup FAILED%w% - no usable restore file was written.
     echo    Tried: !BAKFILE!
@@ -414,8 +633,8 @@ if "%_bkok%"=="0" (
 :: Count captured and skipped keys, so a backup taken through a connection drop is reported partial.
 set "_bkn=0" & set "_bks=0"
 :: The for /f child reads BAKFILE from its environment; the path itself would be expanded again.
-for /f %%n in ('findstr /b /x /c:"call :dcx_do" "%%BAKFILE%%" 2^>nul ^| find /c /v ""') do set "_bkn=%%n"
-for /f %%n in ('findstr /b /c:":: DCX_SKIP" "%%BAKFILE%%" 2^>nul ^| find /c /v ""') do set "_bks=%%n"
+for /f %%n in ('findstr /b /x /c:"call :dcx_do" ^<"%%BAKFILE%%" 2^>nul ^| find /c /v ""') do set "_bkn=%%n"
+for /f %%n in ('findstr /b /c:":: DCX_SKIP" ^<"%%BAKFILE%%" 2^>nul ^| find /c /v ""') do set "_bks=%%n"
 if not "%_bks%"=="0" goto _backup_partial
 echo  %g%Backup complete.%w% %_bkn% values captured.
 echo    !BAKFILE!
@@ -519,7 +738,7 @@ if /i "%_bkser%"=="unknown" set "_bkser="
 :: mangle a non-ASCII value or adb path: switch before any such line, restore in :dcx_hold.
 (
     echo @echo off
-    echo setlocal
+    echo setlocal DisableDelayedExpansion
     echo :: DCX-generated restore/undo. Stored under dcx_backups - NOT next to adb\.
     echo for /f "tokens=2 delims=:." %%%%a in ^('chcp'^) do set "DCX_CP0=%%%%a"
     echo chcp 65001 ^>nul
@@ -630,10 +849,21 @@ echo  %gold%Disable child process restrictions%w%.
 echo.
 goto :eof
 
+:_sg_empty
+:: %1 namespace, %2 key, after a settings get that printed no line: errorlevel 0 when the phone did
+:: answer - a key holding "" prints an empty line, which for /f skips - and 1 when it did not. The
+:: phone's shell runs the check, so it works where adb hands back no exit code (Android 6 and older).
+setlocal EnableDelayedExpansion
+set "_sgok="
+for /f "delims=" %%v in ('adb shell "settings get %~1 %~2 >/dev/null && echo _DCXOK" 2^>nul ^<nul') do set "_sgl=%%v" & if "!_sgl:~0,6!"=="_DCXOK" set "_sgok=1"
+if defined _sgok (endlocal & exit /b 0)
+endlocal & exit /b 1
+
 :_bk_settings
 :: _bk_settings namespace key outvar: writes a restore line, a put or, for null, a delete.
-:: Read with delayed expansion off so an exclamation mark in the value survives. No output means the
-:: read failed, not unset - Android prints null for that - so it becomes a DCX_SKIP, never a delete.
+:: Read with delayed expansion off so an exclamation mark in the value survives. No output is "" when
+:: :_sg_empty says the phone answered (restored as put ''); otherwise the read failed - Android
+:: prints null for unset - so it becomes a DCX_SKIP, never a delete.
 :: outvar is the NAME of the variable holding the output file, not the path.
 setlocal DisableDelayedExpansion
 set "_ns=%~1"
@@ -641,17 +871,34 @@ set "_key=%~2"
 set "_out=%~3"
 set "_val="
 set "_got="
-for /f "delims=" %%v in ('adb shell settings get %_ns% %_key% 2^>nul ^<nul') do set "_val=%%v" & set "_got=1"
+set "_emp="
+:: eol off: the default eol=; would drop a value starting with ; and :_sg_empty would call it "".
+for /f delims^=^ eol^= %%v in ('adb shell settings get %_ns% %_key% 2^>nul ^<nul') do set "_val=%%v" & set "_got=1"
+if not defined _got call :_sg_empty %_ns% %_key% && set "_emp=1"
 setlocal EnableDelayedExpansion
+if defined _emp set "_BKCMD=settings put %_ns% %_key% ''"
+if defined _emp goto _bk_settings_emit
 if not defined _got goto _bk_settings_unread
 :: adb hands the device shell the value bare, so the whole remote command goes as one argument
 :: and the value is single-quoted inside it, embedded single quotes escaped POSIX-style.
 set "_sv=!_val:'='\''!"
 if /i "!_val!"=="null" (set "_BKCMD=settings delete %_ns% %_key%") else (set "_BKCMD=settings put %_ns% %_key% '!_sv!'")
+:: Android re-reads an animation scale with its live value as the default, so deleting one keeps
+:: it until a reboot: an unset scale is put back as 1.0, its default.
+if /i "!_val!"=="null" for %%k in (window_animation_scale transition_animation_scale animator_duration_scale) do if /i "%_key%"=="%%k" set "_BKCMD=settings put %_ns% %_key% '1.0'"
+
+:_bk_settings_emit
 call :_bk_emit "%_out%"
 if errorlevel 1 (endlocal & endlocal & exit /b 1)
 endlocal
 endlocal
+exit /b 0
+
+:_sg_show
+:: %1 namespace, %2 key, %3 = the variable a settings get left empty: (empty) when the key holds "",
+:: (no answer) when the phone did not answer - never null, which is what an unset key reads.
+call :_sg_empty %~1 %~2 && (set "%~3=(empty)" & exit /b 0)
+set "%~3=(no answer)"
 exit /b 0
 
 :_bk_settings_unread
@@ -817,6 +1064,8 @@ endlocal
 exit /b 0
 
 :_bk_emit_quoted
+:: Doubled here too: cmd expands comment lines as well, and a percent-tilde with no number ends the file.
+set "_e=!_e:%%=%%%%!"
 >>"!%~1!" echo :: DCX_SKIP the value below holds a double quote, which cannot survive a .bat:
 >>"!%~1!" echo ::   !_e!
 endlocal
@@ -866,6 +1115,8 @@ call :_bk_settings secure camera_double_tap_power_gesture_disabled "%~1"
 call :_bk_settings secure camera_double_twist_to_flip_enabled "%~1"
 call :_bk_settings global charging_sounds_enabled    "%~1"
 call :_bk_settings global charging_vibration_enabled "%~1"
+call :_bk_settings secure charging_sounds_enabled    "%~1"
+call :_bk_settings secure charging_vibration_enabled "%~1"
 call :_bk_settings global sys_storage_threshold_percentage "%~1"
 call :_bk_settings global sys_storage_threshold_max_bytes "%~1"
 call :_bk_settings global low_power_trigger_level    "%~1"
@@ -897,6 +1148,9 @@ exit /b 0
 :: Restore from backup file
 :: ===================================================================
 :restore
+set "_bkfrom=1"
+
+:restore_page
 cls
 title Restore Settings
 call :logo
@@ -922,13 +1176,19 @@ if not exist "!_bkl!" (
     pause > nul
     goto menu
 )
+:: 17 a page: a classic window is 37 rows with no scrollback, and the newest backups, listed first,
+:: would scroll away for good. The numbers stay, so any number can be picked from any page.
+set /a "_bkto=_bkfrom+17"
 setlocal DisableDelayedExpansion
 set "i=0"
-for /f "tokens=1* delims=:" %%a in ('findstr /n /r "." "%%_bkl%%" 2^>nul') do (
+for /f "tokens=1* delims=:" %%a in ('^(findstr /n /r "." ^<"%%_bkl%%"^) 2^>nul') do (
     set "i=%%a"
-    if %%a LSS 10 (echo      [%%a] %%b) else if %%a LSS 100 (echo     [%%a] %%b) else (echo    [%%a] %%b)
+    if %%a GEQ %_bkfrom% if %%a LSS %_bkto% if %%a LSS 10 (echo      [%%a] %%b) else if %%a LSS 100 (echo     [%%a] %%b) else (echo    [%%a] %%b)
 )
 endlocal & set "i=%i%"
+set /a "_bklast=_bkto-1"
+if !_bklast! GTR !i! set "_bklast=!i!"
+if !i! GTR 17 echo    [M] More ^(!_bkfrom!-!_bklast! of !i! shown^)
 if "%i%"=="0" (
     echo  %r%No backup files found.%w%
     echo.
@@ -941,6 +1201,10 @@ echo.
 set "ri=" & set /p ri="Pick a backup to restore >> "
 call :_noin ri || goto dcx_noinput
 if "!ri!"=="0" goto menu
+:: M: the next page, then back to the first.
+if /i "!ri!"=="M" set /a "_bkfrom=_bkto"
+if /i "!ri!"=="M" if !_bkfrom! GTR !i! set "_bkfrom=1"
+if /i "!ri!"=="M" goto restore_page
 :: Digits only: the call set below expands the reply a second time.
 :: eol=0 so a reply starting with ; is still checked.
 set "_ribad="
@@ -953,7 +1217,7 @@ if defined _ribad (
 :: Look up the chosen line. set /p takes the name from a file as it is, so ! % and ^ survive.
 del "!DCX_TMP!\bkpick.txt" >nul 2>&1
 setlocal DisableDelayedExpansion
-for /f "tokens=1* delims=:" %%a in ('findstr /n /r "." "%%_bkl%%" 2^>nul') do if "%%a"=="%ri%" >"%DCX_TMP%\bkpick.txt" echo(%%b
+for /f "tokens=1* delims=:" %%a in ('^(findstr /n /r "." ^<"%%_bkl%%"^) 2^>nul') do if "%%a"=="%ri%" >"%DCX_TMP%\bkpick.txt" echo(%%b
 endlocal
 set "_chosen="
 if exist "!DCX_TMP!\bkpick.txt" set /p "_chosen=" <"!DCX_TMP!\bkpick.txt"
@@ -968,7 +1232,7 @@ set "RESTOREFILE=!BACKUPDIR!\!_chosen!"
 :: The file names its source phone in a DCX_DEVICE line; checking here explains a mismatch on
 :: this screen. Older untagged files still restore, with a warning.
 set "_rwant="
-for /f "tokens=3" %%s in ('findstr /b /c:":: DCX_DEVICE " "%%RESTOREFILE%%" 2^>nul') do set "_rwant=%%s"
+for /f "tokens=3" %%s in ('^(findstr /b /c:":: DCX_DEVICE " ^<"%%RESTOREFILE%%"^) 2^>nul') do set "_rwant=%%s"
 set "_rhave="
 for /f "delims=" %%s in ('adb get-serialno 2^>nul') do set "_rhave=%%s"
 :: Both serials are phone text, so they are only ever read late.
@@ -978,7 +1242,7 @@ echo  About to apply settings from:
 echo    !RESTOREFILE!
 :: A file written untagged on purpose says DCX device serial not recorded - it is not old.
 set "_runrec="
-if not defined _rwant findstr /b /c:":: DCX device serial not recorded" "!RESTOREFILE!" >nul 2>&1 && set "_runrec=1"
+if not defined _rwant (findstr /b /c:":: DCX device serial not recorded" <"!RESTOREFILE!") >nul 2>&1 && set "_runrec=1"
 if defined _runrec echo  %y%This file does not say which phone it came from%w% - DCX could not record that
 if defined _runrec echo  phone's serial when it wrote the file. Check it is the right phone.
 if not defined _rwant if not defined _runrec echo  %y%This file predates device tagging%w% - check it is the right phone.
@@ -1013,8 +1277,10 @@ goto menu
 echo.
 echo  %r%That backup was taken over another connection or from another phone.%w% DCX could
 echo  not confirm it is this phone, and restoring it onto another one would write its
-echo  resolution, density and every delete line there. Connect !_rwant! ^(Wireless ADB
-echo  [7] picks between USB and Wi-Fi entries^), or pick a backup taken from !_rhave!.
+echo  resolution, density and every delete line there. Connect the phone it came from ^(in
+echo  Wireless ADB, a phone's number makes it the one in use^), or pick a backup of this one.
+echo    Taken from    : !_rwant!
+echo    Connected now : !_rhave!
 echo.
 pause > nul
 goto menu
@@ -1028,7 +1294,7 @@ echo  %g%Preview%w% - comparing !_chosen!
 echo  against the phone as it is right now. %g%Nothing on the device is changed.%w%
 echo.
 :: Older files pass the command to :dcx_do as an argument, not in DCX_CMD: nothing to compare.
-findstr /b /c:"call :dcx_do " "!RESTOREFILE!" >nul 2>&1 && goto restore_preview_old
+(findstr /b /c:"call :dcx_do " <"!RESTOREFILE!") >nul 2>&1 && goto restore_preview_old
 :: This window's own folder, not one shared by every DCX window.
 set "_pvdir=!DCX_TMP!\preview"
 set "_pvraw=!_pvdir!\raw.txt"
@@ -1036,15 +1302,15 @@ if not exist "!_pvdir!" mkdir "!_pvdir!" 2>nul
 del "!_pvdir!\backup.txt" "!_pvdir!\now.txt" "!_pvraw!" "!_pvdir!\slice.txt" "!_pvdir!\diff.txt" >nul 2>&1
 :: The capture lines follow :dcx_main; only that slice is compared.
 set "_pvsk="
-for /f "tokens=1 delims=:" %%n in ('findstr /n /b /x /c:":dcx_main" "%%RESTOREFILE%%" 2^>nul') do set "_pvsk=%%n"
+for /f "tokens=1 delims=:" %%n in ('^(findstr /n /b /x /c:":dcx_main" ^<"%%RESTOREFILE%%"^) 2^>nul') do set "_pvsk=%%n"
 if not defined _pvsk goto restore_preview_bad
 more +%_pvsk% "!RESTOREFILE!" > "!_pvdir!\slice.txt" 2>nul
-findstr /b /c:"set " "!_pvdir!\slice.txt" | findstr /v /c:"DCX_OK" > "!_pvdir!\backup.txt"
+findstr /b /c:"set " <"!_pvdir!\slice.txt" | findstr /v /c:"DCX_OK" > "!_pvdir!\backup.txt"
 echo  Reading the current values from the phone - about six seconds.
 echo  %y%The window will not accept input until it finishes.%w%
 echo.
 call :_bk_capture_all _pvraw
-findstr /b /c:"set " "!_pvraw!" > "!_pvdir!\now.txt"
+(findstr /b /c:"set " <"!_pvraw!") > "!_pvdir!\now.txt"
 :: Values never reach a command line: /g: reads patterns from a file; /x whole line, /l literal.
 set "_pvold=0" & set "_pvnew=0" & set "_pvdiff="
 for /f %%n in ('find /c /v "" ^< "%%_pvdir%%\backup.txt"') do set "_pvold=%%n"
@@ -1053,6 +1319,8 @@ for /f %%n in ('find /c /v "" ^< "%%_pvdir%%\now.txt"') do set "_pvnew=%%n"
 :: line of 512 bytes or more (a long tile list) and an empty pattern file, and then counts 0.
 set "DCX_PVA=!_pvdir!\backup.txt" & set "DCX_PVB=!_pvdir!\now.txt" & set "DCX_PVO=!_pvdir!\changes.txt"
 del "!_pvdir!\changes.txt" >nul 2>&1
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
 powershell -NoProfile -Command "$ErrorActionPreference='Stop'; try { $u=New-Object Text.UTF8Encoding $false; $n=New-Object 'Collections.Generic.HashSet[string]' (,[string[]][IO.File]::ReadAllLines($env:DCX_PVB,$u)); $d=@([IO.File]::ReadAllLines($env:DCX_PVA,$u) | Where-Object { -not $n.Contains($_) }); [IO.File]::WriteAllLines($env:DCX_PVO,[string[]]$d,$u); exit 0 } catch { exit 1 }" <nul
 chcp 65001 >nul <nul
 set "DCX_PVA=" & set "DCX_PVB=" & set "DCX_PVO="
@@ -1119,7 +1387,7 @@ echo  %b%[%w%3%b%]%w% Back to the restore prompt
 set "pvk=" & set /p pvk="Choose An Option >> "
 call :_noin pvk || goto dcx_noinput
 if "!pvk!"=="1" (start "" notepad "!_pvdir!\diff.txt" & goto restore_preview_menu)
-if "!pvk!"=="2" (cls & title Restore preview  -  SPACE=next page   Q=quit back to menu & more "!_pvdir!\diff.txt" & pause >nul & cls & call :logo & goto restore_confirm)
+if "!pvk!"=="2" (cls & title Restore preview  -  SPACE=next page   Q=quit back to menu & more "!_pvdir!\diff.txt" & echo. & echo Press Any Button To Go Back & pause >nul & cls & call :logo & goto restore_confirm)
 cls
 call :logo
 goto restore_confirm
@@ -1148,12 +1416,15 @@ goto restore_confirm
 
 :_restore_run
 cls
+:: A file with no restore line would report "Restored 0 settings" and look like a success.
+(findstr /b /c:"call :dcx_do" <"!RESTOREFILE!") >nul 2>&1 || goto _restore_empty
 echo  Running restore ^(output below^)...
 echo.
 :: Nested cmd so a restore .bat calling plain exit cannot close DCX; /nopause keeps the hold here.
-:: The child expands RESTOREFILE itself - path parsed once; cmd /c strips the outer quote pair.
+:: The child expands RESTOREFILE itself - path parsed once; /s strips the outer quote pair. /d: no
+:: AutoRun; /v:off: the file is written for plain expansion, whatever the registry's default.
 call :_retarget RESTOREFILE
-cmd /c ""%%RESTOREFILE%%" /nopause"
+cmd /d /v:off /s /c ""%%RESTOREFILE%%" /nopause"
 set "_rrc=%errorlevel%"
 set "DCX_RETARGET="
 set "_rdev="
@@ -1172,12 +1443,20 @@ if not "%_rrc%"=="0" (
 )
 :: Android 14+ without root can accept a device_config write and keep nothing; Preview shows it.
 set "_rdcfg="
-if "%_rrc%"=="0" if /i "%_rdev%"=="device" if !SDK! GEQ 34 findstr /c:"DCX_CMD=device_config " "!RESTOREFILE!" >nul 2>&1 && set "_rdcfg=1"
+if "%_rrc%"=="0" if /i "%_rdev%"=="device" if !SDK! GEQ 34 (findstr /c:"DCX_CMD=device_config " <"!RESTOREFILE!") >nul 2>&1 && set "_rdcfg=1"
 if defined _rdcfg echo  %y%Note:%w% Android 14+ without root can accept a device_config value without keeping it.
 if defined _rdcfg echo  Restore this file again with [P] Preview to see whether those values now match.
 echo  ----------------------------------------
 echo.
 echo  Press any key to return to the main menu . . .
+pause >nul
+goto menu
+
+:_restore_empty
+echo.
+echo  %y%This file holds no restore commands%w% - it was written while the phone did not answer,
+echo  so there is nothing it could put back. Nothing was run. Take a fresh Backup.
+echo.
 pause >nul
 goto menu
 
@@ -1206,7 +1485,7 @@ adb shell "rm -f /data/local/tmp/_dcx_bench; dd if=/dev/zero of=/data/local/tmp/
 set "_bnrc=!errorlevel!"
 type "!DCX_TMP!\bench.txt" 2>nul
 if not "!_bnrc!"=="0" goto _bench_wplain
-findstr /i /c:"bytes" "!DCX_TMP!\bench.txt" >nul 2>&1 || goto _bench_wplain
+(findstr /i /c:"bytes" <"!DCX_TMP!\bench.txt") >nul 2>&1 || goto _bench_wplain
 goto _bench_read
 
 :_bench_wplain
@@ -1221,7 +1500,7 @@ adb shell "dd if=/data/local/tmp/_dcx_bench of=/dev/null bs=1048576 iflag=direct
 set "_bnrc=!errorlevel!"
 type "!DCX_TMP!\bench.txt" 2>nul
 if not "!_bnrc!"=="0" goto _bench_rplain
-findstr /i /c:"bytes" "!DCX_TMP!\bench.txt" >nul 2>&1 || goto _bench_rplain
+(findstr /i /c:"bytes" <"!DCX_TMP!\bench.txt") >nul 2>&1 || goto _bench_rplain
 goto _bench_end
 
 :_bench_rplain
@@ -1251,8 +1530,11 @@ echo                 %g%[%w%3%g%]%w% Logcat capture         (crash log, or recor
 echo                 %g%[%w%4%g%]%w% Bootloader info        (fastboot, read-only, USB only)
 echo                 %g%[%w%5%g%]%w% Sideload an update     (an official OTA package, through recovery)
 echo                 %g%[%w%6%g%]%w% Show broken apps       (crashing, wrong processor type, too old, leftovers)
-echo                 %g%[%w%7%g%]%w% Back
+echo                 %g%[%w%7%g%]%w% Fix a broken feature   (leftovers of tweaks, debloat or other tools)
+echo                 %g%[%w%8%g%]%w% Back
+if defined _AN call :_anim_go
 set "shm=" & set /p shm="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin shm || goto dcx_noinput
 if "!shm!"=="1" goto shell_live
 if "!shm!"=="2" goto cmdlib
@@ -1260,7 +1542,8 @@ if "!shm!"=="3" goto logcap
 if "!shm!"=="4" goto fbinfo
 if "!shm!"=="5" goto sideload
 if "!shm!"=="6" goto brokenapps
-if "!shm!"=="7" goto menu
+if "!shm!"=="7" (set "_fx_from=shell" & goto fixlib)
+if "!shm!"=="8" goto menu
 goto shell
 
 :shell_live
@@ -1287,11 +1570,10 @@ title Broken apps
 call :logo
 echo                          %b%[%w% Broken apps %b%]%w%
 echo.
-echo  Looks for apps that cannot work as installed: ones Android saw crash, stop responding or
-echo  fail to start ^(Android 11+ keeps that history; older phones only the crash log since the
-echo  last start^), ones built for another processor type than this phone, ones built for an
-echo  Android too old for it, and data left behind by apps that are gone. Nothing is changed
-echo  until you pick one to remove. System apps are shown, never offered for removal.
+echo  Finds apps that crashed, froze or failed to start, apps built for another processor or for an
+echo  Android too old for this phone, and data left by removed apps. Before Android 11 only crashes
+echo  since the phone last restarted are known. Nothing changes until you pick an app to remove;
+echo  system apps, archived apps and apps of another user or profile are listed, never offered.
 echo.
 set "_bad=!DCX_TMP!\broken"
 if exist "!_bad!\" rd /s /q "!_bad!" >nul 2>&1
@@ -1310,10 +1592,10 @@ if defined _babad set "_bamin="
 echo  Reading the app list ^(this takes a moment on a phone with many apps^)...
 :: Each list ends with a marker: without it the phone did not answer, which is not "nothing found".
 adb shell "dumpsys package packages && echo _DCXEND" <nul >"!_bad!\pk.txt" 2>nul
-findstr /c:"_DCXEND" "!_bad!\pk.txt" >nul 2>&1 || goto brokenapps_noans
+(findstr /c:"_DCXEND" <"!_bad!\pk.txt") >nul 2>&1 || goto brokenapps_noans
 if !SDK! GEQ 30 (
     adb shell "dumpsys activity exit-info && echo _DCXEND" <nul >"!_bad!\ex.txt" 2>nul
-    findstr /c:"_DCXEND" "!_bad!\ex.txt" >nul 2>&1 && set "_basrc=exit-info"
+    (findstr /c:"_DCXEND" <"!_bad!\ex.txt") >nul 2>&1 && set "_basrc=exit-info"
     if not "!_basrc!"=="exit-info" del "!_bad!\ex.txt" >nul 2>&1
 ) else (
     adb logcat -b crash -d -v threadtime <nul >"!_bad!\cr.txt" 2>nul
@@ -1322,13 +1604,15 @@ if !SDK! GEQ 30 (
 :: The package picker's list helper: validated names, one per line, in <arg>.ok.
 set "_ppd=!_bad!"
 adb shell "pm list packages -3 --user 0 && echo _DCXEND" <nul >"!_bad!\inst.txt" 2>nul
-findstr /c:"_DCXEND" "!_bad!\inst.txt" >nul 2>&1 || goto brokenapps_noans
+(findstr /c:"_DCXEND" <"!_bad!\inst.txt") >nul 2>&1 || goto brokenapps_noans
 adb shell "pm list packages -u -3 --user 0 && echo _DCXEND" <nul >"!_bad!\all.txt" 2>nul
-findstr /c:"_DCXEND" "!_bad!\all.txt" >nul 2>&1 || goto brokenapps_noans
+(findstr /c:"_DCXEND" <"!_bad!\all.txt") >nul 2>&1 || goto brokenapps_noans
 call :_pp_list inst
 call :_pp_list all
 set "DCX_BA_DIR=!_bad!" & set "DCX_BA_ABI=!_baabi!" & set "DCX_BA_MIN=!_bamin!" & set "DCX_BA_SDK=!SDK!" & set "DCX_BA_SRC=!_basrc!"
-powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $d=$env:DCX_BA_DIR; $abi=@(($env:DCX_BA_ABI -split ',') | Where-Object { $_ -match '^[A-Za-z0-9_.-]+$' }); $min=0; [void][int]::TryParse($env:DCX_BA_MIN,[ref]$min); $sdk=0; [void][int]::TryParse($env:DCX_BA_SDK,[ref]$sdk); $pk=@{}; $cur=$null; $in=$false; foreach($l in [IO.File]::ReadLines($d+'\pk.txt')){ if($l -eq 'Packages:'){ $in=$true; continue }; if($in -and $l.Length -gt 0 -and $l[0] -ne ' '){ $in=$false }; if(-not $in){ continue }; if($l -match '^  Package \[([A-Za-z][A-Za-z0-9_.]*)\] \('){ $cur=@{abi='';abi2='';tgt=-1;sys=$false;inst='';gone=$false}; $pk[$Matches[1]]=$cur; continue }; if($null -eq $cur){ continue }; if($l -match '^    primaryCpuAbi=(\S+)'){ $cur.abi=$Matches[1] } elseif($l -match '^    secondaryCpuAbi=(\S+)'){ $cur.abi2=$Matches[1] } elseif($l -match '^    versionCode=\S+.* targetSdk=(\d+)'){ $cur.tgt=[int]$Matches[1] } elseif($l -match '^    pkgFlags=\[(.*)\]'){ $cur.sys=((' '+$Matches[1]+' ') -like '* SYSTEM *') } elseif($l -match '^    pkg=null'){ $cur.gone=$true } elseif($l -match '^    User 0: .* installed=(true|false)'){ $cur.inst=$Matches[1] } }; $cr=@{}; function Hit($p,$k,$ts,$keep){ if(-not $cr[$p]){ $cr[$p]=@{c=0;n=0;a=0;s=0;last=''} }; $e=$cr[$p]; $e[$k]=$e[$k]+1; if($keep){ if(-not $e.last){ $e.last=$ts } } else { $e.last=$ts } }; if(Test-Path -LiteralPath ($d+'\ex.txt')){ $cp=$null; $ts=''; foreach($l in [IO.File]::ReadLines($d+'\ex.txt')){ if($l -match '^\s*package: ([A-Za-z][A-Za-z0-9_.]*)\s*$'){ $cp=$Matches[1]; continue }; if($null -eq $cp){ continue }; if($l -match 'timestamp=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'){ $ts=$Matches[1] }; if($l -match ' reason=(\d+) '){ $rc=[int]$Matches[1]; if($rc -eq 4){ Hit $cp 'c' $ts $true } elseif($rc -eq 5){ Hit $cp 'n' $ts $true } elseif($rc -eq 6){ Hit $cp 'a' $ts $true } elseif($rc -eq 7){ Hit $cp 's' $ts $true } } } } elseif(Test-Path -LiteralPath ($d+'\cr.txt')){ foreach($l in [IO.File]::ReadLines($d+'\cr.txt')){ $ts=''; if($l -match '^(\d\d-\d\d \d\d:\d\d:\d\d)'){ $ts=$Matches[1] }; if($l -match ' E AndroidRuntime: Process: ([A-Za-z][A-Za-z0-9_.]*)(:\S*)?, PID: '){ Hit $Matches[1] 'c' $ts $false } elseif($l -match ' F DEBUG +: pid: \d+, tid: \d+, name: .*>>> ([A-Za-z][A-Za-z0-9_.]*)(:\S*)? <<<'){ Hit $Matches[1] 'n' $ts $false } } }; $inst=@{}; foreach($n in [IO.File]::ReadLines($d+'\inst.ok')){ $inst[$n]=1 }; $left=New-Object System.Collections.Generic.List[string]; foreach($n in [IO.File]::ReadLines($d+'\all.ok')){ if(-not $inst[$n]){ $left.Add($n) } }; $out=New-Object System.Collections.Generic.List[string]; $nb=0; $ns=0; $has64=($abi -match '64').Count -gt 0; foreach($n in ($pk.Keys | Sort-Object)){ $p=$pk[$n]; $why=New-Object System.Collections.Generic.List[string]; $x=$cr[$n]; if($x){ $t=@(); if($x.c){ $t+=('crashed '+$x.c+' time(s)') }; if($x.n){ $t+=('crashed in native code '+$x.n+' time(s)') }; if($x.a){ $t+=('stopped responding '+$x.a+' time(s)') }; if($x.s){ $t+=('failed to start '+$x.s+' time(s)') }; $w=($t -join ', '); if($x.last){ $w+=' (last: '+$x.last+')' }; $why.Add($w) }; if($p.sys){ if($why.Count){ $out.Add('s|'+$n+'|'+($why -join '; ')); $ns++ }; continue }; if($p.inst -eq 'false' -or $p.gone){ if(-not $inst[$n] -and -not $left.Contains($n)){ $left.Add($n) }; continue }; if($p.abi -and $p.abi -ne 'null' -and $abi.Count -and ($abi -notcontains $p.abi)){ $why.Add('built for another processor type ('+$p.abi+'; this phone runs '+($abi -join ' ')+'), so Android cannot start it') } elseif($sdk -ge 34 -and $has64 -and $p.abi -and $p.abi -ne 'null' -and $p.abi -notmatch '64' -and ($p.abi2 -eq '' -or $p.abi2 -eq 'null')){ $why.Add('32-bit only ('+$p.abi+'): Android 14+ warns at each start that it is not compatible') }; if($min -gt 0 -and $p.tgt -ge 0 -and $p.tgt -lt $min){ $why.Add('built for an old Android (targetSdk '+$p.tgt+'; this phone warns below '+$min+' at each start)') }; if($why.Count){ $out.Add('3|'+$n+'|'+($why -join '; ')); $nb++ } }; foreach($n in ($left | Sort-Object)){ $out.Add('l|'+$n+'|data left behind by an app that is no longer installed') }; [IO.File]::WriteAllLines($d+'\list.txt',$out,[Text.Encoding]::ASCII); [IO.File]::WriteAllText($d+'\sum.txt',('apps='+$pk.Count+' broken='+$nb+' system='+$ns+' left='+$left.Count+' src='+$env:DCX_BA_SRC),[Text.Encoding]::ASCII)"
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $d=$env:DCX_BA_DIR; $abi=@(($env:DCX_BA_ABI -split ',') | Where-Object { $_ -match '^[A-Za-z0-9_.-]+$' }); $min=0; [void][int]::TryParse($env:DCX_BA_MIN,[ref]$min); $sdk=0; [void][int]::TryParse($env:DCX_BA_SDK,[ref]$sdk); $pk=@{}; $cur=$null; $in=$false; foreach($l in [IO.File]::ReadLines($d+'\pk.txt')){ if($l -eq 'Packages:'){ $in=$true; continue }; if($in -and $l.Length -gt 0 -and $l[0] -ne ' '){ $in=$false }; if(-not $in){ continue }; if($l -match '^  Package \[([A-Za-z][A-Za-z0-9_.]*)\] \('){ $cur=@{abi='';abi2='';tgt=-1;sys=$false;u0='';any=$false;arch=$false;gone=$false}; $pk[$Matches[1]]=$cur; continue }; if($null -eq $cur){ continue }; if($l -match '^    primaryCpuAbi=([A-Za-z0-9_.-]+)'){ $cur.abi=$Matches[1] } elseif($l -match '^    secondaryCpuAbi=([A-Za-z0-9_.-]+)'){ $cur.abi2=$Matches[1] } elseif($l -match '^    versionCode=\S+.* targetSdk=(\d+)'){ $cur.tgt=[int]$Matches[1] } elseif($l -match '^    pkgFlags=\[(.*)\]'){ $cur.sys=((' '+$Matches[1]+' ') -like '* SYSTEM *') } elseif($l -match '^    pkg=null'){ $cur.gone=$true } elseif($l -match '^    User (\d+): (?:.* )?installed=(true|false)'){ if($Matches[2] -eq 'true'){ $cur.any=$true }; if($Matches[1] -eq '0'){ $cur.u0=$Matches[2] } } elseif($l -match '^      archiveTime='){ $cur.arch=$true } }; $cr=@{}; function Hit($p,$k,$ts,$keep){ if(-not $cr[$p]){ $cr[$p]=@{c=0;n=0;a=0;s=0;last=''} }; $e=$cr[$p]; $e[$k]=$e[$k]+1; if($keep){ if(-not $e.last){ $e.last=$ts } } else { $e.last=$ts } }; if(Test-Path -LiteralPath ($d+'\ex.txt')){ $cp=$null; $ts=''; foreach($l in [IO.File]::ReadLines($d+'\ex.txt')){ if($l -match '^\s*package: ([A-Za-z][A-Za-z0-9_.]*)\s*$'){ $cp=$Matches[1]; continue }; if($null -eq $cp){ continue }; if($l -match 'timestamp=(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)'){ $ts=$Matches[1] }; if($l -match ' reason=(\d+) '){ $rc=[int]$Matches[1]; if($rc -eq 4){ Hit $cp 'c' $ts $true } elseif($rc -eq 5){ Hit $cp 'n' $ts $true } elseif($rc -eq 6){ Hit $cp 'a' $ts $true } elseif($rc -eq 7){ Hit $cp 's' $ts $true } } } } elseif(Test-Path -LiteralPath ($d+'\cr.txt')){ foreach($l in [IO.File]::ReadLines($d+'\cr.txt')){ $ts=''; if($l -match '^(\d\d-\d\d \d\d:\d\d:\d\d)'){ $ts=$Matches[1] }; if($l -match ' E AndroidRuntime: Process: ([A-Za-z][A-Za-z0-9_.]*)(:\S*)?, PID: '){ Hit $Matches[1] 'c' $ts $false } elseif($l -match ' F DEBUG +: pid: \d+, tid: \d+, name: .*>>> ([A-Za-z][A-Za-z0-9_.]*)(:\S*)? <<<'){ Hit $Matches[1] 'n' $ts $false } } }; function Wr($s){ $o=New-Object System.Collections.Generic.List[string]; while($s.Length -gt 90){ $j=$s.LastIndexOf(' ',90); if($j -lt 30){ $j=90 }; $o.Add($s.Substring(0,$j)); $s=$s.Substring($j).TrimStart() }; $o.Add($s); return ($o -join '|') }; $inst=@{}; foreach($n in [IO.File]::ReadLines($d+'\inst.ok')){ $inst[$n]=1 }; $all=@{}; foreach($n in [IO.File]::ReadLines($d+'\all.ok')){ $all[$n]=1 }; $off=New-Object System.Collections.Generic.List[string]; $lo=New-Object System.Collections.Generic.List[string]; $rest=New-Object System.Collections.Generic.List[string]; $nb=0; $ns=0; $nk=0; $has64=($abi -match '64').Count -gt 0; foreach($n in ($pk.Keys | Sort-Object)){ $p=$pk[$n]; $why=New-Object System.Collections.Generic.List[string]; $x=$cr[$n]; if($x){ $t=@(); if($x.c){ $t+=('crashed '+$x.c+' time(s)') }; if($x.n){ $t+=('crashed in native code '+$x.n+' time(s)') }; if($x.a){ $t+=('stopped responding '+$x.a+' time(s)') }; if($x.s){ $t+=('failed to start '+$x.s+' time(s)') }; $w=($t -join ', '); if($x.last){ $w+=' (last: '+$x.last+')' }; $why.Add((Wr $w)) }; if($p.sys){ if($why.Count){ $rest.Add('s|'+$n+'|'+($why -join '|')); $ns++ }; continue }; if(-not $inst[$n]){ if($all[$n] -or $p.u0 -eq 'false' -or $p.gone){ if($p.any){ $rest.Add('k|'+$n+'|'+(Wr 'installed for another user or profile (a work profile, Private Space, Secure Folder or a second user)')); $nk++ } elseif($p.arch){ $rest.Add('k|'+$n+'|'+(Wr 'archived: Android keeps its data to restore the app from its store')); $nk++ } else { $lo.Add('l|'+$n+'|'+(Wr 'data left behind: no user or profile on this phone has the app installed')) } }; continue }; if($p.abi -and $p.abi -ne 'null' -and $abi.Count -and ($abi -notcontains $p.abi)){ $why.Add((Wr ('built for another processor type ('+$p.abi+'; this phone runs '+($abi -join ' ')+'), so Android cannot start it'))) } elseif($sdk -ge 34 -and $has64 -and $p.abi -and $p.abi -ne 'null' -and $p.abi -notmatch '64' -and ($p.abi2 -eq '' -or $p.abi2 -eq 'null')){ $why.Add((Wr ('32-bit only ('+$p.abi+'): it runs, but Android 14+ warns when it starts that it is not compatible, until that warning is dismissed once'))) }; if($min -gt 0 -and $p.tgt -ge 0 -and $p.tgt -lt $min){ $why.Add((Wr ('built for an old Android (targetSdk '+$p.tgt+', below '+$min+'): it runs, but Android warns when it starts, until that warning is dismissed once'))) }; if($why.Count){ $off.Add('3|'+$n+'|'+($why -join '|')); $nb++ } }; $out=New-Object System.Collections.Generic.List[string]; $out.AddRange($off); $out.AddRange($lo); $out.AddRange($rest); [IO.File]::WriteAllLines($d+'\list.txt',$out,[Text.Encoding]::ASCII); [IO.File]::WriteAllText($d+'\sum.txt',('apps='+$pk.Count+' broken='+$nb+' system='+$ns+' left='+$lo.Count+' kept='+$nk+' src='+$env:DCX_BA_SRC),[Text.Encoding]::ASCII)"
 :: PowerShell resets the console code page on exit: restore it here.
 chcp 65001 >nul
 set "DCX_BA_DIR=" & set "DCX_BA_ABI=" & set "DCX_BA_MIN=" & set "DCX_BA_SDK=" & set "DCX_BA_SRC="
@@ -1350,18 +1634,21 @@ if not defined _baabi echo  Processor type: the phone did not say which it runs,
 if not defined _bamin echo  Old apps: the phone has no minimum target Android property, so that is not judged this time.
 echo.
 for /f "delims==" %%v in ('set _ba_ 2^>nul') do set "%%v="
-set "_ban=0" & set "_bas=0"
-for /f "usebackq tokens=1,2,* delims=|" %%a in ("!_bad!\list.txt") do (
-    if "%%a"=="s" (
-        set /a _bas+=1
-        set "_ba_s[!_bas!]=%%b" & set "_ba_sw[!_bas!]=%%c"
-    ) else (
-        set /a _ban+=1
-        set "_ba_k[!_ban!]=%%a" & set "_ba_p[!_ban!]=%%b" & set "_ba_w[!_ban!]=%%c"
-    )
+:: One row per app: kind ^| package ^| up to six display lines. The rows a number can pick come first.
+set "_bai=0" & set "_ban=0" & set "_bas=0" & set "_bao=0"
+for /f "usebackq tokens=1-8 delims=|" %%a in ("!_bad!\list.txt") do (
+    set /a _bai+=1
+    set "_ba_k[!_bai!]=%%a" & set "_ba_p[!_bai!]=%%b" & set "_ba_w1[!_bai!]=%%c" & set "_ba_w2[!_bai!]=%%d"
+    set "_ba_w3[!_bai!]=%%e" & set "_ba_w4[!_bai!]=%%f" & set "_ba_w5[!_bai!]=%%g" & set "_ba_w6[!_bai!]=%%h"
+    if "%%a"=="s" ( set /a _bas+=1 ) else if "%%a"=="k" ( set /a _bao+=1 ) else ( set /a _ban+=1 )
 )
-if "!_ban!"=="0" if "!_bas!"=="0" (
-    echo  [%g%OK%w%] Nothing found: no app crashed, every installed app fits this phone, and no data was left behind.
+if "!_bai!"=="0" (
+    set "_baj=1"
+    if "!_basrc!"=="none" set "_baj="
+    if not defined _baabi set "_baj="
+    if not defined _bamin set "_baj="
+    if defined _baj echo  [%g%OK%w%] Nothing found: no app crashed, every app fits this phone, no data was left behind.
+    if not defined _baj echo  [%g%OK%w%] Nothing found in what could be checked ^(the lines above say what was not^).
     echo.
     echo Press Any Button To Go Back
     pause >nul
@@ -1371,15 +1658,23 @@ if not "!_ban!"=="0" (
     echo  Apps you can remove ^(a number below removes the app with its data; reinstall from its store^):
     for /l %%i in (1,1,!_ban!) do (
         echo     %g%[%w%%%i%g%]%w% !_ba_p[%%i]!
-        echo        !_ba_w[%%i]!
+        for %%j in (1 2 3 4 5 6) do if defined _ba_w%%j[%%i] echo        !_ba_w%%j[%%i]!
     )
     echo.
 )
 if not "!_bas!"=="0" (
     echo  System apps with a crash history ^(not offered for removal - update them or clear their storage^):
-    for /l %%i in (1,1,!_bas!) do (
-        echo      - !_ba_s[%%i]!
-        echo        !_ba_sw[%%i]!
+    for /l %%i in (1,1,!_bai!) do if "!_ba_k[%%i]!"=="s" (
+        echo      - !_ba_p[%%i]!
+        for %%j in (1 2 3 4 5 6) do if defined _ba_w%%j[%%i] echo        !_ba_w%%j[%%i]!
+    )
+    echo.
+)
+if not "!_bao!"=="0" (
+    echo  Not installed for you, but kept on this phone ^(never offered for removal^):
+    for /l %%i in (1,1,!_bai!) do if "!_ba_k[%%i]!"=="k" (
+        echo      - !_ba_p[%%i]!
+        for %%j in (1 2 3 4 5 6) do if defined _ba_w%%j[%%i] echo        !_ba_w%%j[%%i]!
     )
     echo.
 )
@@ -1394,12 +1689,18 @@ for /f "eol=0 delims=0123456789" %%c in ("!_bac!") do set "_babad=1"
 if defined _babad goto brokenapps_ask
 if "!_bac:~0,1!"=="0" goto brokenapps_ask
 if not defined _ba_p[!_bac!] goto brokenapps_ask
+if !_bac! GTR !_ban! goto brokenapps_ask
 for /f "delims=" %%k in ("!_bac!") do ( set "_bapkg=!_ba_p[%%k]!" & set "_bakind=!_ba_k[%%k]!" )
+if not "!_bakind!"=="3" if not "!_bakind!"=="l" goto brokenapps_ask
 echo.
 if "!_bakind!"=="l" (
-    echo  About to remove the leftover data of !_bapkg! ^(the app itself is already gone^).
+    echo  About to delete the data an app left behind:
+    echo    !_bapkg!
+    echo  No user or profile on this phone has the app installed or archived ^(this is checked
+    echo  again first^); the data is deleted for good.
 ) else (
-    echo  About to remove !_bapkg! with its data. Reinstall it from its store if you want it back.
+    echo  About to remove this app with its data ^(reinstall it from its store to get it back^):
+    echo    !_bapkg!
 )
 echo    [Y] Remove    [N] Cancel
 :: Ctrl+C makes choice return 0; treat it as No.
@@ -1443,9 +1744,14 @@ goto shell
 :: %1 = a package name the worker validated, %2 = 3 (installed third-party app) or l (leftover data).
 :: Only pm's own "Success" line counts, and the phone is asked again afterwards. A third-party app
 :: removed for user 0 is gone from the phone - install-existing cannot bring it back - so -k is not
-:: used: its data would only be the next leftover. Counts into DCX_VOK / DCX_VFAIL.
+:: used: its data would only be the next leftover. Leftover data goes for every user (pm's default),
+:: so first the phone must confirm that no user or profile has the app or keeps it archived.
+:: Counts into DCX_VOK / DCX_VFAIL.
 set "_pmok=" & set "_pmmsg="
 if "%~2"=="l" (
+    adb shell "dumpsys package %~1 && echo _DCXEND" <nul >"!_bad!\one.txt" 2>nul
+    (findstr /c:"_DCXEND" <"!_bad!\one.txt") >nul 2>&1 || ( echo [%r%^^!%w%] %~1 not removed: the phone did not answer the check first. & set /a DCX_VFAIL+=1 & exit /b 1 )
+    (findstr /c:" installed=true" /c:"archiveTime=" <"!_bad!\one.txt") >nul 2>&1 && ( echo [%r%^^!%w%] %~1 not removed: a user or profile has it now, or it is archived. & set /a DCX_VFAIL+=1 & exit /b 1 )
     for /f "delims=" %%r in ('adb shell pm uninstall %~1 ^<nul 2^>^&1') do ( if "%%r"=="Success" set "_pmok=1"
         set "_pmmsg=%%r" )
 ) else (
@@ -1459,11 +1765,1194 @@ if not defined _pmok (
     exit /b 1
 )
 :: Read back: the leftover must be gone from the -u list, the app from the plain list.
-if "%~2"=="l" ( call :_pkg_installed %~1 "-u --user 0" ) else ( call :_pkg_installed %~1 "--user 0" )
-if errorlevel 2 ( echo [%y%WARN%w%] %~1: pm said Success, but the phone did not answer the check afterwards. & set /a DCX_VFAIL+=1 & set /a DCX_VUNK+=1 & exit /b 1 )
+if "%~2"=="l" ( call :_pkg_installed %~1 -u ) else ( call :_pkg_installed %~1 )
+if errorlevel 2 ( echo [%y%WARN%w%] %~1: pm said Success; the check after it got no answer. & set /a DCX_VFAIL+=1 & set /a DCX_VUNK+=1 & exit /b 1 )
 if errorlevel 1 ( echo [%g%+%w%] %~1 removed. & set /a DCX_VOK+=1 & exit /b 0 )
 echo [%r%^^!%w%] %~1: pm said Success, but it is still listed.
 set /a DCX_VFAIL+=1
+exit /b 1
+:: ===================================================================
+:: Fix a broken feature (Shell and tools 7): symptom cards for what a tweak, a debloat or another
+:: tool leaves behind. :_fx_scan reads every signal in one marker-terminated adb shell call, and the
+:: phone's own shell turns each answer into a TAG=token line, so no free phone text reaches cmd. A
+:: card shows [POSSIBLE] or [ok], what its fix does and the exact commands, and changes nothing
+:: without Y. Each change first records the old state in the session undo file (Tweaks 14), runs
+:: only where the phone has the command, and is read back into DCX_VOK / DCX_VFAIL. The connect
+:: banner, :_hb_startup, uses the same scan. Entry: _fx_from = shell or menu, where Back goes.
+:: ===================================================================
+:fixlib
+cls
+title Fix a broken feature
+call :logo
+echo                          %b%[%w% Fix a broken feature %b%]%w%
+echo.
+echo  Reading the phone - one call, a few seconds . . .
+call :_fx_scan
+set "_fxrc=!errorlevel!"
+
+:fixlib_show
+cls
+title Fix a broken feature
+call :logo
+echo                          %b%[%w% Fix a broken feature %b%]%w%
+echo.
+if "!_fxrc!"=="2" goto fixlib_notmp
+if not "!_fxrc!"=="0" goto fixlib_noans
+echo  What tweaks, debloat or other tools left behind. A card changes nothing without Y,
+echo  and each fix records its undo first ^(Tweaks 14^).
+echo.
+echo    %g%[%w%1%g%]%w%  !_fxtag1! !_fxtl1!
+echo    %g%[%w%2%g%]%w%  !_fxtag2! !_fxtl2!
+echo    %g%[%w%3%g%]%w%  !_fxtag3! !_fxtl3!
+echo    %g%[%w%4%g%]%w%  !_fxtag4! !_fxtl4!
+echo    %g%[%w%5%g%]%w%  !_fxtag5! !_fxtl5!
+echo    %g%[%w%6%g%]%w%  !_fxtag6! !_fxtl6!
+echo    %g%[%w%7%g%]%w%  !_fxtag7! !_fxtl7!
+echo    %g%[%w%8%g%]%w%  !_fxtag8! !_fxtl8!
+echo    %g%[%w%9%g%]%w%  !_fxtag9! !_fxtl9!
+echo    %g%[%w%10%g%]%w% !_fxtag10! !_fxtl10!
+echo    %g%[%w%11%g%]%w% !_fxtag11! !_fxtl11!
+echo    %g%[%w%12%g%]%w% !_fxtag12! !_fxtl12!
+echo    %g%[%w%13%g%]%w% !_fxtag13! !_fxtl13!
+echo    %g%[%w%14%g%]%w% !_fxtag14! !_fxtl14!
+echo.
+echo  [?] = not read    [-] = not on this phone or Android    [i] = opens its own check
+echo    %g%[%w%R%g%]%w% Read the phone again    %g%[%w%U%g%]%w% Show hidden findings on connect again    %g%[%w%0%g%]%w% Back
+
+:fixlib_ask
+set "fx=" & set /p fx="Choose An Option >> "
+call :_noin fx || goto dcx_noinput
+if not defined fx goto fixlib_ask
+if "!fx!"=="0" goto fixlib_back
+if /i "!fx!"=="R" goto fixlib
+if /i "!fx!"=="U" goto fixlib_unhide
+if "!fx!"=="1" goto fx_c1
+if "!fx!"=="2" goto fx_c2
+if "!fx!"=="3" goto fx_c3
+if "!fx!"=="4" goto fx_c4
+if "!fx!"=="5" goto fx_c5
+if "!fx!"=="6" goto fx_c6
+if "!fx!"=="7" goto fx_c7
+if "!fx!"=="8" goto fx_c8
+if "!fx!"=="9" goto fx_c9
+if "!fx!"=="10" goto fx_c10
+if "!fx!"=="11" goto fx_c11
+if "!fx!"=="12" goto fx_c12
+if "!fx!"=="13" goto fx_c13
+if "!fx!"=="14" goto fx_c14
+goto fixlib_ask
+
+:fixlib_noans
+:: No _DCXEND: the phone did not answer, which is never "nothing found". Only R and Back.
+echo  [%r%^^!%w%] The phone did not answer, so nothing was checked - check the connection, then R.
+echo.
+echo    %g%[%w%R%g%]%w% Read the phone again    %g%[%w%0%g%]%w% Back
+
+:fixlib_noans_ask
+set "fx=" & set /p fx="Choose An Option >> "
+call :_noin fx || goto dcx_noinput
+if "!fx!"=="0" goto fixlib_back
+if /i "!fx!"=="R" goto fixlib
+goto fixlib_noans_ask
+
+:fixlib_notmp
+echo  [%r%^^!%w%] Could not make the scratch folder !DCX_TMP!\fixlib - is TEMP writable?
+echo  Press any key . . .
+pause >nul
+goto fixlib_back
+
+:fixlib_back
+if "!_fx_from!"=="menu" goto menu
+goto shell
+
+:fixlib_unhide
+:: The connect banner's hidden list for this phone goes, with its boot mark, so the next connect
+:: checks again and shows every finding.
+call :_phone_sn || goto fixlib_unhide_retry
+
+:fixlib_unhide_sn
+set "_hbh=!PROFDIR!\health\hidden_!_psn!.txt"
+set "_hbb=!PROFDIR!\health\!_psn!.boot"
+if not exist "!_hbh!" goto fixlib_unhide_none
+del "!_hbh!" "!_hbb!" >nul 2>&1
+if exist "!_hbh!" goto fixlib_unhide_fail
+echo  [%g%+%w%] Hidden findings show again the next time this phone connects.
+timeout /t 2 /nobreak >nul
+goto fixlib_show
+
+:fixlib_unhide_none
+echo  [%b%i%w%] Nothing is hidden for this phone.
+timeout /t 2 /nobreak >nul
+goto fixlib_show
+
+:fixlib_unhide_fail
+echo  [%r%^^!%w%] Could not delete !_hbh!
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fixlib_unhide_retry
+:: No serial. A phone that answers is asked once more, so one lost answer is not taken for a phone
+:: without a serial; one that does not answer is never told that nothing is hidden for it.
+call :_phone_live || goto fixlib_unhide_noans
+call :_phone_sn || goto fixlib_unhide_nosn
+goto fixlib_unhide_sn
+
+:fixlib_unhide_noans
+echo  [%r%^^!%w%] No answer, so U could not tell which phone this is: nothing changed, try again.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fixlib_unhide_nosn
+echo  [%b%i%w%] This phone has no serial DCX can use, so nothing can be hidden for it.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fx_c1
+:: 1 Play services: the package or its framework disabled, held back in the background, or in a
+:: rare-or-lower standby bucket. Each part is fixed only where the scan found it; a part the phone
+:: answered for is proof that this Android has the command that fixes it.
+call :_fx_head 1
+if "!_fxc1!"=="N" goto fx_c1_none
+if not defined _fxv_PMD goto fx_unread
+if not defined _fxv_PMI goto fx_unread
+set "_fx1g=" & set "_fx1f=" & set "_fx1ops=" & set "_fx1sb=" & set "_fx1r=" & set "_fx1i="
+if defined _fxm_ANY_gms if not defined _fxm_INS_gms set "_fx1r=1"
+if defined _fxv_GIA if defined _fxm_INS_gms set "_fx1i=1"
+if defined _fxv_GIA if defined _fx1r set "_fx1i=1"
+if defined _fxm_DIS_gms set "_fx1g=1"
+if defined _fxm_INS_gsf if defined _fxm_DIS_gsf set "_fx1f=1"
+if defined _fx1g call :_fx_st P "Google Play services, com.google.android.gms, is disabled."
+if defined _fx1r call :_fx_st P "Google Play services was removed for this user; Android keeps it to put back."
+if not defined _fx1g if not defined _fx1r call :_fx_st K "Google Play services is enabled."
+if defined _fx1f call :_fx_st P "Google Services Framework, com.google.android.gsf, is disabled."
+if defined _fxm_INS_gsf if not defined _fx1f call :_fx_st K "Google Services Framework is enabled."
+for %%o in (RUN_ANY_IN_BACKGROUND RUN_IN_BACKGROUND WAKE_LOCK START_FOREGROUND INSTANT_APP_START_FOREGROUND) do if defined _fxm_GOP_%%o set "_fx1ops=!_fx1ops! %%o"
+if defined _fx1ops call :_fx_st P "Held back in the background, set to ignore:!_fx1ops!"
+if defined _fxv_GOPD if not defined _fx1ops call :_fx_st K "Its background app-ops are not held back."
+if not defined _fxv_GOPD if !SDK! GEQ 26 call :_fx_st U "Its background app-ops could not be read."
+for %%s in (40 45 50) do if "!_fxv_GSB!"=="%%s" set "_fx1sb=%%s"
+if defined _fx1sb call :_fx_st P "Standby bucket !_fx1sb!, rare or lower: its jobs and alarms wait."
+if defined _fxv_GSB if not defined _fx1sb call :_fx_st K "Its standby bucket does not hold it back."
+if not defined _fxv_GSB if !SDK! GEQ 28 call :_fx_st U "Its standby bucket could not be read."
+if defined _fx1i call :_fx_st P "Play services is set inactive, so its work waits."
+if not defined _fx1g if not defined _fx1f if not defined _fx1ops if not defined _fx1sb if not defined _fx1r if not defined _fx1i goto fx_nothing
+if defined _fx1r if !SDK! LSS 26 if not defined _fx1g if not defined _fx1f if not defined _fx1ops if not defined _fx1sb if not defined _fx1i goto fx_old_restore
+if defined _fx1r if !SDK! LSS 26 (set "_fx1r=" & call :_fx_st N "Android 7.1 and older have no command that puts a removed app back.")
+echo.
+echo  The fix lets Google's services run again, which undoes a deliberate de-Googling.
+echo  It runs:
+if defined _fx1g echo    adb shell pm enable --user 0 com.google.android.gms
+if defined _fx1r echo    adb shell cmd package install-existing --user 0 com.google.android.gms
+if defined _fx1f echo    adb shell pm enable --user 0 com.google.android.gsf
+for %%o in (!_fx1ops!) do echo    adb shell cmd appops set com.google.android.gms %%o allow
+if defined _fx1i echo    adb shell am set-inactive --user 0 com.google.android.gms false
+if defined _fx1sb echo    adb shell am set-standby-bucket --user 0 com.google.android.gms active
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+if defined _fx1g call :_fx_pkg_on com.google.android.gms
+if defined _fx1r call :_fx_pkg_back com.google.android.gms
+if defined _fx1f call :_fx_pkg_on com.google.android.gsf
+if defined _fx1ops call :_fx_gms_ops
+if defined _fx1i call :_fx_gms_idle
+if defined _fx1sb call :_fx_gms_sb
+goto fx_done
+
+:fx_c1_none
+call :_fx_st N "Google Play services is not on this phone, so it cannot be what broke."
+goto fx_nothing
+
+:fx_c2
+:: 2 Play Store: disabled, or removed for this user - Android keeps it, and install-existing
+:: (Android 8+) puts it back. A phone without one has nothing to fix.
+call :_fx_head 2
+if not defined _fxv_PMU goto fx_unread
+if not defined _fxv_PMI goto fx_unread
+if not defined _fxv_PMD goto fx_unread
+if not defined _fxm_ANY_vending call :_fx_st N "This phone has no Play Store, com.android.vending."
+if not defined _fxm_ANY_vending goto fx_nothing
+set "_fx2m="
+if not defined _fxm_INS_vending set "_fx2m=I"
+if defined _fxm_INS_vending if defined _fxm_DIS_vending set "_fx2m=E"
+if "!_fx2m!"=="E" call :_fx_st P "The Play Store is disabled for this user."
+if "!_fx2m!"=="I" call :_fx_st P "The Play Store was removed for this user; Android keeps it to put back."
+if not defined _fx2m call :_fx_st K "The Play Store is installed and enabled."
+if not defined _fx2m goto fx_nothing
+if "!_fx2m!"=="I" if !SDK! LSS 26 goto fx_old_restore
+echo.
+echo  The fix puts the Play Store back for this user; it does not update it or sign you in.
+echo  It runs:
+if "!_fx2m!"=="E" echo    adb shell pm enable --user 0 com.android.vending
+if "!_fx2m!"=="I" echo    adb shell cmd package install-existing --user 0 com.android.vending
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+if "!_fx2m!"=="E" call :_fx_pkg_on com.android.vending
+if "!_fx2m!"=="I" call :_fx_pkg_back com.android.vending
+goto fx_done
+
+:fx_c3
+:: 3 System apps removed for this user: the -s -u list minus the installed one, read now through
+:: the package picker's own checks (:_pp_list). install-existing (Android 8+) puts one back; its
+:: undo removes it again and keeps its data, as Debloat did.
+call :_fx_head 3
+if !SDK! LSS 26 goto fx_old_restore
+echo  Reading the system apps removed for this user . . .
+set "_ppd=!_fxd!"
+adb shell "pm list packages -s --user 0 && echo _DCXEND" <nul >"!_fxd!\inst.txt" 2>nul
+(findstr /c:"_DCXEND" <"!_fxd!\inst.txt") >nul 2>&1 || goto fx_unread
+adb shell "pm list packages -s -u --user 0 && echo _DCXEND" <nul >"!_fxd!\all.txt" 2>nul
+(findstr /c:"_DCXEND" <"!_fxd!\all.txt") >nul 2>&1 || goto fx_unread
+call :_pp_list inst
+call :_pp_list all
+for /f "delims==" %%v in ('set _ppI_ 2^>nul') do set "%%v="
+for /f "usebackq delims=" %%n in ("!_fxd!\inst.ok") do set "_ppI_%%n=1"
+for /f "delims==" %%v in ('set _fx3p[ 2^>nul') do set "%%v="
+set "_fx3n=0"
+:: Sorted, as the package picker lists them; pm's own order if sort fails.
+("%SystemRoot%\System32\sort.exe" <"!_fxd!\all.ok") >"!_fxd!\all.srt" 2>nul || del "!_fxd!\all.srt" >nul 2>&1
+if not exist "!_fxd!\all.srt" copy /y "!_fxd!\all.ok" "!_fxd!\all.srt" >nul 2>&1
+for /f "usebackq delims=" %%n in ("!_fxd!\all.srt") do if not defined _ppI_%%n (set /a _fx3n+=1 & set "_fx3p[!_fx3n!]=%%n")
+for /f "delims==" %%v in ('set _ppI_ 2^>nul') do set "%%v="
+if "!_fx3n!"=="0" call :_fx_st K "No system app is removed for this user."
+if "!_fx3n!"=="0" goto fx_nothing
+call :_fx_st P "!_fx3n! system app(s) removed for this user - Android keeps them to put back:"
+for /l %%i in (1,1,15) do if defined _fx3p[%%i] echo     %g%[%w%%%i%g%]%w% !_fx3p[%%i]!
+if !_fx3n! GTR 15 echo     ... !_fx3n! in all, the first 15 shown. App Mgr 6 puts back any of them by name.
+echo.
+echo  A number puts that app back: adb shell cmd package install-existing --user 0 ^<package^>
+
+:fx_c3_ask
+set "fx3=" & set /p fx3="App number to put back (Enter = back) >> "
+call :_noin fx3 || goto dcx_noinput
+if not defined fx3 goto fixlib_show
+set "_fx3bad="
+for /f "eol=0 delims=0123456789" %%c in ("!fx3!") do set "_fx3bad=1"
+if defined _fx3bad goto fx_c3_ask
+if "!fx3:~0,1!"=="0" goto fx_c3_ask
+if not defined _fx3p[!fx3!] goto fx_c3_ask
+if !fx3! GTR 15 goto fx_c3_ask
+for /f "delims=" %%k in ("!fx3!") do set "_fx3pkg=!_fx3p[%%k]!"
+echo.
+echo  About to put back for this user: !_fx3pkg!
+call :_fx_yn "Put it back" || goto fixlib_show
+call :_act_reset
+call :_fx_pkg_back !_fx3pkg!
+goto fx_done
+
+:fx_c4
+:: 4 Animation scales at 0. Accessibility's Remove animations writes 0 as well, so the card says to
+:: leave them if that was the user's choice; 1.0 is Android's default.
+call :_fx_head 4
+if not defined _fxv_SL goto fx_unread
+set "_fx4k="
+for %%k in (window_animation_scale transition_animation_scale animator_duration_scale) do call :_fx_c4row %%k
+if not defined _fx4k goto fx_nothing
+echo.
+echo  At 0 an animation is off: screens jump, and loading spinners can stand still.
+echo  The fix sets each 0 back to 1.0 - leave them if you switched animations off.
+echo  It runs:
+for %%k in (!_fx4k!) do echo    adb shell settings put global %%k 1.0
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+for %%k in (!_fx4k!) do call :_fx_set global %%k 1.0
+goto fx_done
+
+:fx_c5
+:: 5 A wm size or wm density override (Gaming 9, the Display Scaler, sets them on purpose; Android's
+:: own Display size setting is a density override, a maker's resolution switch a size override). The
+:: override's own value is the undo, read again just before the reset. Only a size override of
+:: another shape than the panel (WS=A) goes on the connect banner (_fxbn5).
+call :_fx_head 5
+if not defined _fxm_WS_P if not defined _fxm_WD_P goto fx_unread
+set "_fx5s=" & set "_fx5d="
+if defined _fxm_WS_O set "_fx5s=1"
+if defined _fxm_WD_O set "_fx5d=1"
+if defined _fx5s if defined _fxm_WS_A call :_fx_st P "The screen resolution is overridden to another shape, wm size."
+if defined _fx5s if not defined _fxm_WS_A call :_fx_st P "The screen resolution is overridden, wm size."
+if not defined _fx5s if defined _fxm_WS_P call :_fx_st K "The screen resolution is the panel's own."
+if not defined _fxm_WS_P call :_fx_st U "The screen resolution could not be read."
+if defined _fx5d call :_fx_st P "The display size is overridden, wm density."
+if not defined _fx5d if defined _fxm_WD_P call :_fx_st K "The display size is the phone's own."
+if not defined _fxm_WD_P call :_fx_st U "The display size could not be read."
+if not defined _fx5s if not defined _fx5d goto fx_nothing
+echo.
+echo  The fix puts the phone's own resolution and display size back.
+echo  Leave it if you chose it, in Display size or the maker's Screen resolution.
+echo  It runs:
+if defined _fx5s echo    adb shell wm size reset
+if defined _fx5d echo    adb shell wm density reset
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_wm
+goto fx_done
+
+:fx_c6
+:: 6 The thermal status pinned (IsStatusOverride: true, Android 10+). Gaming 2 and Performance
+:: props On pin it; the reset is the safe direction, as the status then follows the real heat.
+call :_fx_head 6
+if !SDK! GTR 0 if !SDK! LSS 29 call :_fx_st N "The thermal service needs Android 10 or newer."
+if !SDK! GTR 0 if !SDK! LSS 29 goto fx_nothing
+if not defined _fxv_THO goto fx_unread
+if "!_fxv_THO!"=="0" call :_fx_st K "The phone reports its own thermal status."
+if "!_fxv_THO!"=="0" goto fx_nothing
+call :_fx_st P "The thermal status is pinned: IsStatusOverride is true."
+echo.
+echo  The fix lets apps see the phone's real thermal status again, so games can ease off.
+echo  It is the safe direction: the phone's own throttling never stopped.
+echo  It runs:
+echo    adb shell cmd thermalservice reset
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_thermal
+goto fx_done
+
+:fx_c7
+:: 7 Battery saver constants, activity manager constants (Battery 7 Aggressive saver, Gaming 5
+:: Performance props) and debug.force_low_ram. An empty string is no rule, so only a value counts.
+call :_fx_head 7
+if not defined _fxv_SL goto fx_unread
+set "_fx7b=" & set "_fx7a=" & set "_fx7r="
+for %%t in (0 1 X) do if "!_fxv_S_battery_saver_constants!"=="%%t" set "_fx7b=1"
+for %%t in (0 1 X) do if "!_fxv_S_activity_manager_constants!"=="%%t" set "_fx7a=1"
+if "!_fxv_LR!"=="1" set "_fx7r=1"
+if defined _fx7b call :_fx_st P "battery_saver_constants is set: battery saver runs on custom rules."
+if not defined _fx7b call :_fx_st K "battery_saver_constants is not set."
+if defined _fx7a call :_fx_st P "activity_manager_constants is set: background apps meet custom limits."
+if not defined _fx7a call :_fx_st K "activity_manager_constants is not set."
+if defined _fx7r call :_fx_st P "debug.force_low_ram is true: a debug build then acts as a low-RAM phone."
+if "!_fxv_LR!"=="0" call :_fx_st K "debug.force_low_ram is not set."
+if not defined _fxv_LR call :_fx_st U "debug.force_low_ram could not be read."
+if not defined _fx7b if not defined _fx7a if not defined _fx7r goto fx_nothing
+echo.
+echo  The fix removes these, so Android's own battery saver and background limits apply.
+echo  It runs:
+if defined _fx7b echo    adb shell settings delete global battery_saver_constants
+if defined _fx7a echo    adb shell settings delete global activity_manager_constants
+if defined _fx7r echo    adb shell setprop debug.force_low_ram ''
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+if defined _fx7b call :_fx_set global battery_saver_constants DELETE
+if defined _fx7a call :_fx_set global activity_manager_constants DELETE
+if defined _fx7r call :_fx_prop debug.force_low_ram
+goto fx_done
+
+:fx_c8
+:: 8 Don't keep activities: always_finish_activities 1 (Developer options, Battery page 2 B).
+call :_fx_head 8
+if not defined _fxv_SL goto fx_unread
+if "!_fxv_S_always_finish_activities!"=="X" call :_fx_st U "always_finish_activities holds a value other than 0 or 1."
+if "!_fxv_S_always_finish_activities!"=="X" goto fx_nothing
+if not "!_fxv_S_always_finish_activities!"=="1" call :_fx_st K "Don't keep activities is off."
+if not "!_fxv_S_always_finish_activities!"=="1" goto fx_nothing
+call :_fx_st P "Don't keep activities is on: always_finish_activities is 1."
+echo.
+echo  The fix turns Don't keep activities off, so apps keep their place.
+echo  It runs:
+echo    adb shell settings put global always_finish_activities 0
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_set global always_finish_activities 0
+goto fx_done
+
+:fx_c9
+:: 9 The logs silenced. liblog reads only the first letter of persist.log.tag and log.tag, upper-
+:: cased: S (or false) silences everything, F and A keep only fatal lines (AOSP liblog properties.cpp).
+call :_fx_head 9
+if not defined _fxv_LT goto fx_unread
+set "_fx9p=" & set "_fx9r="
+if "!_fxv_LT!"=="1" set "_fx9p=1"
+if "!_fxv_LTR!"=="1" set "_fx9r=1"
+if defined _fx9p call :_fx_st P "persist.log.tag starts with S, F, A, E or W: the logs are silenced."
+if not defined _fx9p call :_fx_st K "persist.log.tag does not silence the logs."
+if defined _fx9r call :_fx_st P "log.tag starts with S, F, A, E or W: silenced until a reboot."
+if not defined _fx9r if defined _fxv_LTR call :_fx_st K "log.tag does not silence the logs."
+if not defined _fx9p if not defined _fx9r goto fx_nothing
+echo.
+echo  The fix clears the tag, so apps' logs and crash logs are kept again.
+echo  It clears only these; Battery 10 On reverts the rest of Logs Off.
+echo  It runs:
+if defined _fx9p echo    adb shell setprop persist.log.tag ''
+if defined _fx9r echo    adb shell setprop log.tag ''
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+if defined _fx9p call :_fx_prop persist.log.tag
+if defined _fx9r call :_fx_prop log.tag
+goto fx_done
+
+:fx_c10
+:: 10 package_verifier_enable 0. Android 10 and older read it before an install; 11 and newer do
+:: not, so there it is not judged (Gaming 3 says the same).
+call :_fx_head 10
+if !SDK! GEQ 30 call :_fx_st N "Android 11 and newer do not read package_verifier_enable."
+if !SDK! GEQ 30 goto fx_nothing
+if "!SDK!"=="0" call :_fx_st U "The phone did not say which Android it runs, so this is not judged."
+if "!SDK!"=="0" goto fx_nothing
+if not defined _fxv_SL goto fx_unread
+if not "!_fxv_S_package_verifier_enable!"=="0" call :_fx_st K "package_verifier_enable is not 0: installs are checked."
+if not "!_fxv_S_package_verifier_enable!"=="0" goto fx_nothing
+call :_fx_st P "package_verifier_enable is 0: this Android skips the check before an install."
+echo.
+echo  The fix turns the check before each install back on.
+echo  It runs:
+echo    adb shell settings put global package_verifier_enable 1
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_set global package_verifier_enable 1
+goto fx_done
+
+:fx_c11
+:: 11 Wi-Fi and Bluetooth scanning off (Battery 3). Also a privacy choice, which the card says.
+call :_fx_head 11
+if not defined _fxv_SL goto fx_unread
+set "_fx11k="
+if "!_fxv_S_wifi_scan_always_enabled!"=="0" set "_fx11k=wifi_scan_always_enabled"
+if "!_fxv_S_ble_scan_always_enabled!"=="0" set "_fx11k=!_fx11k! ble_scan_always_enabled"
+if "!_fxv_S_wifi_scan_always_enabled!"=="0" call :_fx_st P "Wi-Fi scanning is off: wifi_scan_always_enabled is 0."
+if not "!_fxv_S_wifi_scan_always_enabled!"=="0" call :_fx_st K "Wi-Fi scanning is not switched off."
+if "!_fxv_S_ble_scan_always_enabled!"=="0" call :_fx_st P "Bluetooth scanning is off: ble_scan_always_enabled is 0."
+if not "!_fxv_S_ble_scan_always_enabled!"=="0" call :_fx_st K "Bluetooth scanning is not switched off."
+if not defined _fx11k goto fx_nothing
+echo.
+echo  The fix turns the scans back on, so location indoors is quicker and more exact.
+echo  Scanning off is also a privacy choice - leave it if that was you.
+echo  It runs:
+for %%k in (!_fx11k!) do echo    adb shell settings put global %%k 1
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+for %%k in (!_fx11k!) do call :_fx_set global %%k 1
+goto fx_done
+
+:fx_c12
+:: 12 System apps taken off Doze's system list (Battery page 2 option 3). dumpsys deviceidle lists
+:: them under "Removed from whitelist system apps:"; sys-whitelist reset (Android 8+) puts them back
+:: (AOSP DeviceIdleController). A name that is not a plain package name cannot get its undo line.
+call :_fx_head 12
+if !SDK! GTR 0 if !SDK! LSS 26 call :_fx_st N "Android 8 or newer: older ones cannot take an app off Doze's system list."
+if !SDK! GTR 0 if !SDK! LSS 26 goto fx_nothing
+:: A removed app the phone named proves the dump was read as well as its mLightEnabled line does.
+if not defined _fxv_DZD if "!_fxdzx!"=="0" goto fx_unread
+if "!_fxdzx!"=="0" call :_fx_st K "Every system app is on Doze's system list."
+if "!_fxdzx!"=="0" goto fx_nothing
+call :_fx_st P "!_fxdzx! system app(s) were taken off Doze's system list:"
+set "_fxi=0"
+for /f "usebackq delims=" %%n in ("!_fxd!\dz.ok") do (set /a _fxi+=1 & if !_fxi! LEQ 12 echo        %%n)
+if !_fxdzn! GTR 12 echo        ... !_fxdzn! in all.
+if not "!_fxdzn!"=="!_fxdzx!" goto fx_c12_odd
+echo.
+echo  The fix puts every one back, so their alarms, sync and push are not held back.
+echo  It runs:
+echo    adb shell cmd deviceidle sys-whitelist reset
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_doze
+goto fx_done
+
+:fx_c12_odd
+:: Found, but not every name can get its undo line: said and held, never "nothing to fix".
+echo  [%y%NOTE%w%] Some are not plain package names, so no undo can be written: nothing changes.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fx_c13
+:: 13 One app's notifications: App check reads that app and fixes Android's own settings for it.
+set "ACK_RET=fixlib"
+goto appcheck_pkg
+
+:fx_c14
+:: 14 DeviceConfig sync frozen (Tweaks 13; older DCX froze it in Battery Logs Off). Not account
+:: sync. A build without the getter reports nothing, and is not judged.
+call :_fx_head 14
+if !SDK! GTR 0 if !SDK! LSS 30 call :_fx_st N "DeviceConfig sync can be frozen from Android 11 on."
+if !SDK! GTR 0 if !SDK! LSS 30 goto fx_nothing
+if not defined _fxv_DCS call :_fx_st U "This build does not report the sync mode, so it is not judged."
+if not defined _fxv_DCS goto fx_nothing
+if "!_fxv_DCS!"=="none" call :_fx_st K "DeviceConfig sync is on: none."
+if "!_fxv_DCS!"=="none" goto fx_nothing
+call :_fx_st P "DeviceConfig sync is frozen: !_fxv_DCS!."
+echo.
+echo  The fix lets feature flags update from the server again. This is not account sync.
+echo  It runs:
+echo    adb shell device_config set_sync_disabled_for_tests none
+call :_fx_yn || goto fixlib_show
+call :_act_reset
+call :_fx_dcsync
+goto fx_done
+
+:fx_done
+call :_act_summary
+echo.
+if defined _fxwrote echo  What this changed can be undone from Tweaks 14, which runs the session undo file.
+echo  Press any key . . .
+pause >nul
+goto fixlib
+
+:fx_nothing
+:: A [?] row above means part of the card was not read: then nothing found is not "all fine".
+echo.
+if defined _fxunr echo  Nothing to fix in what could be checked; the [?] lines above say what was not.
+if not defined _fxunr echo  Nothing to fix here.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fx_unread
+echo  [%r%^^!%w%] The phone did not answer this part, so it is not judged - R reads it again.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:fx_old_restore
+:: Not "nothing to fix": the app may well be missing, but this Android has no command that puts it
+:: back, or the phone did not say which Android it runs.
+if "!SDK!"=="0" echo  [%y%NOTE%w%] The phone does not say which Android it runs, so DCX does not try to put it back.
+if not "!SDK!"=="0" echo  [%y%NOTE%w%] Android 7.1 and older have no command that puts a removed app back.
+echo  Press any key . . .
+pause >nul
+goto fixlib_show
+
+:_fx_head
+:: %1 = card number: a fresh screen with its title. _fxunr is set by any [?] row below it.
+set "_fxunr=" & set "_fxwrote="
+cls
+title Fix a broken feature
+call :logo
+echo                          %b%[%w% !_fxtl%~1! %b%]%w%
+echo.
+exit /b
+
+:_fx_st
+:: %1 = P found, K fine, U not read, N not on this phone or Android; %2 = the text, no cmd specials.
+if "%~1"=="P" echo  [%y%POSSIBLE%w%] %~2
+if "%~1"=="K" echo  [%g%ok%w%]       %~2
+if "%~1"=="U" echo  [%b%?%w%]        %~2
+if "%~1"=="U" set "_fxunr=1"
+if "%~1"=="N" echo  [%b%-%w%]        %~2
+exit /b
+
+:_fx_yn
+:: The card's question; %1 = what Y does, Fix it when empty. errorlevel 0 = Y. choice gives 0 on
+:: Ctrl+C and 255 when input ends: both are No.
+echo.
+if "%~1"=="" echo    [Y] Fix it    [N] Back
+if not "%~1"=="" echo    [Y] %~1    [N] Back
+choice /c:YN /n >nul
+if errorlevel 2 exit /b 1
+if not errorlevel 1 exit /b 1
+exit /b 0
+
+:_fx_c4row
+:: %1 = an animation scale: its line, and _fx4k lists the ones at 0.
+if "!_fxv_S_%~1!"=="0" call :_fx_st P "%~1 is 0: that animation is off."
+if "!_fxv_S_%~1!"=="0" set "_fx4k=!_fx4k! %~1"
+if not "!_fxv_S_%~1!"=="0" call :_fx_st K "%~1 is not 0."
+exit /b
+
+:_fx_scan
+:: One adb shell call reads every signal the cards and the connect banner use. The phone's shell
+:: prints each as TAG=token from a fixed set; a read it cannot vouch for leaves its tag out, and the
+:: _DCXEND at the end proves the phone answered at all - without it nothing is "fine". The command
+:: stays under the 4 KB an Android 6 adb takes. errorlevel 0 read (and :_fx_judge has run), 1 the
+:: phone did not answer, 2 no scratch folder. _fxv_TAG = its token, _fxm_TAG_token = 1 for each one.
+set "_fxd=!DCX_TMP!\fixlib"
+if not exist "!_fxd!\" md "!_fxd!" >nul 2>&1
+if not exist "!_fxd!\" exit /b 2
+set "_fxs=!_fxd!\scan.txt"
+for /f "delims==" %%v in ('set _fxv_ 2^>nul') do set "%%v="
+for /f "delims==" %%v in ('set _fxm_ 2^>nul') do set "%%v="
+del "!_fxs!" "!_fxd!\scan.ok" "!_fxd!\dz.ok" >nul 2>&1
+adb shell "echo ::; echo BC=$(getprop sys.boot_completed); settings list global 2>/dev/null | while IFS== read k v; do case $k in adb_enabled) echo SL=1;; window_animation_scale|transition_animation_scale|animator_duration_scale|always_finish_activities|package_verifier_enable|wifi_scan_always_enabled|ble_scan_always_enabled|battery_saver_constants|activity_manager_constants) case $v in null) t=U;; '') t=E;; 0|0.0|.0|0.00) t=0;; 1|1.0) t=1;; *) t=X;; esac; echo S_$k=$t;; esac; done; d=$(pm list packages -d --user 0 2>/dev/null) && echo PMD=1; for l in $d; do case $l in package:com.google.android.gms) echo DIS=gms;; package:com.google.android.gsf) echo DIS=gsf;; package:com.android.vending) echo DIS=vending;; esac; done; i=$(pm list packages --user 0 2>/dev/null) && echo PMI=1; for l in $i; do case $l in package:com.google.android.gms) echo INS=gms;; package:com.google.android.gsf) echo INS=gsf;; package:com.android.vending) echo INS=vending;; esac; done; u=$(pm list packages -u --user 0 com.android.vending 2>/dev/null) && echo PMU=1; for l in $u; do case $l in package:com.android.vending) echo ANY=vending;; esac; done; g=$(pm list packages -u --user 0 com.google.android.gms 2>/dev/null) && echo PMG=1; for l in $g; do case $l in package:com.google.android.gms) echo ANY=gms;; esac; done; o=$(cmd appops get com.google.android.gms 2>/dev/null | while read a b c; do echo $a$b; done); case $o in '') ;; *) echo GOPD=1;; esac; for w in $o; do case $w in RUN_ANY_IN_BACKGROUND:ignore*|RUN_ANY_IN_BACKGROUND:deny*) echo GOP=RUN_ANY_IN_BACKGROUND;; RUN_IN_BACKGROUND:ignore*|RUN_IN_BACKGROUND:deny*) echo GOP=RUN_IN_BACKGROUND;; WAKE_LOCK:ignore*|WAKE_LOCK:deny*) echo GOP=WAKE_LOCK;; START_FOREGROUND:ignore*|START_FOREGROUND:deny*) echo GOP=START_FOREGROUND;; INSTANT_APP_START_FOREGROUND:ignore*|INSTANT_APP_START_FOREGROUND:deny*) echo GOP=INSTANT_APP_START_FOREGROUND;; esac; done; case $(am get-standby-bucket com.google.android.gms 2>/dev/null) in 40) echo GSB=40;; 45) echo GSB=45;; 50) echo GSB=50;; [0-9]*) echo GSB=0;; esac; case $(am get-inactive com.google.android.gms 2>/dev/null) in *true*) echo GIA=1;; esac; dumpsys thermalservice 2>/dev/null | while read a b c; do case $a$b in IsStatusOverride:true) echo THO=1;; IsStatusOverride:false) echo THO=0;; esac; case $a$b$c in ThermalStatus:[0-6]) echo THS=$c;; esac; done; wm size 2>/dev/null | while read a b c; do case $a$b in Physicalsize:) echo WS=P; p=$c;; Overridesize:) echo WS=O; echo ${p}x$c | { IFS=x read pw ph ow oh; [ $pw -gt 0 ] && [ $ph -gt 0 ] && [ $ow -gt 0 ] && [ $oh -gt 0 ] && { [ $((pw*oh-ow*ph)) -gt $((pw*oh/50)) ] || [ $((ow*ph-pw*oh)) -gt $((pw*oh/50)) ]; } && echo WS=A; } 2>/dev/null;; esac; done; wm density 2>/dev/null | while read a b c; do case $a$b in Physicaldensity:) echo WD=P;; Overridedensity:) echo WD=O;; esac; done; case $(getprop ro.debuggable):$(getprop debug.force_low_ram) in 1:true|1:1) echo LR=1;; *) echo LR=0;; esac; case $(getprop persist.log.tag) in [SsFfAaEeWw]*) echo LT=1;; '') echo LT=0;; *) echo LT=2;; esac; case $(getprop log.tag) in [SsFfAaEeWw]*) echo LTR=1;; '') echo LTR=0;; *) echo LTR=2;; esac; case $(device_config get_sync_disabled_for_tests 2>/dev/null) in none) echo DCS=none;; persistent) echo DCS=persistent;; until_reboot) echo DCS=until_reboot;; esac; r=0; dumpsys deviceidle 2>/dev/null | while read l; do case $l in 'Removed from whitelist system apps:') r=1;; mEnabled=*|mLightEnabled=*|mDeepEnabled=*) echo DZD=1; r=0;; *' '*|*:*|*=*|'') r=0;; *) case $r in 1) echo DZR=$l;; esac;; esac; done; echo _DCXEND" <nul >"!_fxs!.raw" 2>nul
+find /v "" <"!_fxs!.raw" >"!_fxs!" 2>nul
+(findstr /x /c:"_DCXEND" <"!_fxs!") >nul 2>&1 || exit /b 1
+:: Only a TAG=token line made of letters, digits, _ and . is read, so the plain read below is safe.
+:: The Doze names are package names: a letter first, then letters, digits, dots and underscores go
+:: on to dz.ok, as :_pp_list does; _fxdzx counts every one the phone named.
+(findstr /r /x /c:"[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_][ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_]*=[ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.]*" <"!_fxs!") >"!_fxd!\scan.ok" 2>nul
+for /f "usebackq tokens=1,* delims==" %%a in ("!_fxd!\scan.ok") do set "_fxv_%%a=%%b" & set "_fxm_%%a_%%b=1"
+(findstr /r /x /c:"DZR=[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ][abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.]*" <"!_fxs!") >"!_fxd!\dz.flt" 2>nul
+type nul >"!_fxd!\dz.ok"
+for /f "usebackq tokens=1,* delims==" %%a in ("!_fxd!\dz.flt") do >>"!_fxd!\dz.ok" echo(%%b
+set "_fxdzn=0" & set "_fxdzx=0"
+for /f "usebackq delims=" %%n in ("!_fxd!\dz.ok") do set /a _fxdzn+=1
+(findstr /b /c:"DZR=" <"!_fxs!") >"!_fxd!\dz.all" 2>nul
+for /f "usebackq delims=" %%n in ("!_fxd!\dz.all") do set /a _fxdzx+=1
+call :_fx_judge
+exit /b 0
+
+:_fx_judge
+:: Card states from the scan: P found, K fine, U not read, N not on this phone or Android, I opens
+:: its own check. _fxbn<n> is the connect banner's line for a found card, _fxtag<n> the list's tag.
+set "_fxtl1=Push messages or Google sign-in broken"
+set "_fxtl2=Play Store missing or will not open"
+set "_fxtl3=A removed system app is missing"
+set "_fxtl4=Animations instant or missing"
+set "_fxtl5=Screen resolution or display size changed"
+set "_fxtl6=Phone hot, but apps do not back off"
+set "_fxtl7=Battery saver acts oddly, or apps get killed"
+set "_fxtl8=Apps restart when you switch back to them"
+set "_fxtl9=Crash logs or bug reports come out empty"
+set "_fxtl10=Installs not checked - Android 10 and older"
+set "_fxtl11=Location poor indoors"
+set "_fxtl12=Doze holds back system apps"
+set "_fxtl13=One app's notifications are late - App check"
+set "_fxtl14=Feature flags stopped updating"
+for /l %%i in (1,1,14) do set "_fxc%%i=U"
+for /l %%i in (1,1,14) do set "_fxbn%%i="
+set "_fxcv1="
+:: 1 Play services disabled (P2), only its framework disabled (P3), or held back in the background (P1).
+:: Without Play services the framework carries no push, so there the card stays N.
+if defined _fxv_PMG if not defined _fxm_ANY_gms if not defined _fxm_INS_gms set "_fxc1=N"
+if not defined _fxv_PMG if defined _fxv_PMI if not defined _fxm_INS_gms set "_fxc1=N"
+if defined _fxv_PMD if defined _fxm_INS_gms set "_fxc1=K"
+if "!_fxc1!"=="K" if !SDK! GEQ 26 if not defined _fxv_GOPD set "_fxc1=U"
+if "!_fxc1!"=="K" if !SDK! GEQ 28 if not defined _fxv_GSB set "_fxc1=U"
+if defined _fxm_INS_gms for %%o in (RUN_ANY_IN_BACKGROUND RUN_IN_BACKGROUND WAKE_LOCK START_FOREGROUND INSTANT_APP_START_FOREGROUND) do if defined _fxm_GOP_%%o set "_fxc1=P1"
+if defined _fxm_INS_gms if defined _fxv_GIA set "_fxc1=P1"
+if defined _fxm_INS_gms for %%s in (40 45 50) do if "!_fxv_GSB!"=="%%s" set "_fxc1=P1"
+if defined _fxm_INS_gms if defined _fxm_INS_gsf if defined _fxm_DIS_gsf set "_fxc1=P3"
+if defined _fxm_DIS_gms set "_fxc1=P2"
+if "!_fxc1!"=="P1" set "_fxbn1=Google Play services held back in the background - push messages come late" & set "_fxcv1=P1"
+if "!_fxc1!"=="P2" set "_fxbn1=Google Play services disabled - push messages and Google sign-in break" & set "_fxcv1=P2"
+if "!_fxc1!"=="P3" set "_fxbn1=Google Services Framework disabled - push messages and sign-in can break" & set "_fxcv1=P3"
+if defined _fxm_ANY_gms if not defined _fxm_INS_gms set "_fxc1=P4"
+if "!_fxc1!"=="P4" set "_fxbn1=Google Play services removed for this user - push and sign-in break" & set "_fxcv1=P4"
+if defined _fxbn1 set "_fxc1=P"
+:: 2 Play Store disabled or removed for this user; N when the phone has none.
+if defined _fxv_PMU if not defined _fxm_ANY_vending set "_fxc2=N"
+if defined _fxv_PMU if defined _fxv_PMI if defined _fxv_PMD if defined _fxm_ANY_vending set "_fxc2=K"
+if "!_fxc2!"=="K" if not defined _fxm_INS_vending set "_fxc2=P"
+if "!_fxc2!"=="K" if defined _fxm_DIS_vending set "_fxc2=P"
+if "!_fxc2!"=="P" set "_fxbn2=Play Store disabled or removed for this user - it will not open"
+:: 3 removed system apps and 13 App check read their own lists when opened.
+set "_fxc3=I"
+set "_fxc13=I"
+:: 4 an animation scale at 0
+if defined _fxv_SL set "_fxc4=K"
+for %%k in (window_animation_scale transition_animation_scale animator_duration_scale) do if "!_fxv_S_%%k!"=="0" set "_fxc4=P"
+if "!_fxc4!"=="P" set "_fxbn4=An animation scale is 0 - animations are off"
+:: 5 a wm size or density override. Android's Display size setting writes a density override and a
+:: maker's resolution switch a size override of the panel's shape, so only a size override of another
+:: shape (WS=A, judged by the phone's shell: boxed in or cut off) is banner news.
+if defined _fxm_WS_P if defined _fxm_WD_P set "_fxc5=K"
+if defined _fxm_WS_O set "_fxc5=P"
+if defined _fxm_WD_O set "_fxc5=P"
+if defined _fxm_WS_O if defined _fxm_WS_A set "_fxbn5=Screen resolution set to another shape - the picture is boxed in or cut off"
+:: 6 the thermal status pinned, Android 10+
+if "!_fxv_THO!"=="0" set "_fxc6=K"
+if "!_fxv_THO!"=="1" set "_fxc6=P"
+if !SDK! GTR 0 if !SDK! LSS 29 set "_fxc6=N"
+if "!_fxc6!"=="P" set "_fxbn6=Thermal status pinned - the phone reports a fixed status, not its heat"
+:: 7 battery saver or activity manager constants set, or the low-RAM debug flag on
+if defined _fxv_SL if defined _fxv_LR set "_fxc7=K"
+for %%k in (battery_saver_constants activity_manager_constants) do for %%t in (0 1 X) do if "!_fxv_S_%%k!"=="%%t" set "_fxc7=P"
+if "!_fxv_LR!"=="1" set "_fxc7=P"
+if "!_fxc7!"=="P" set "_fxbn7=Custom battery saver or background limits set - apps may be killed early"
+:: 8 Don't keep activities
+if defined _fxv_SL set "_fxc8=K"
+if "!_fxv_S_always_finish_activities!"=="X" set "_fxc8=U"
+if "!_fxv_S_always_finish_activities!"=="1" set "_fxc8=P"
+if "!_fxc8!"=="P" set "_fxbn8=Don't keep activities is on - apps restart when you switch back"
+:: 9 the logs silenced
+if defined _fxv_LT set "_fxc9=K"
+if "!_fxv_LT!"=="1" set "_fxc9=P"
+if "!_fxv_LTR!"=="1" set "_fxc9=P"
+if "!_fxc9!"=="P" set "_fxbn9=Logging silenced - crash logs and bug reports come out empty"
+:: 10 install checks off: Android 10 and older read the key, 11 and newer do not
+if defined _fxv_SL set "_fxc10=K"
+if "!_fxv_S_package_verifier_enable!"=="0" set "_fxc10=P"
+if !SDK! GEQ 30 set "_fxc10=N"
+if "!SDK!"=="0" set "_fxc10=U"
+if "!_fxc10!"=="P" set "_fxbn10=Install checks off - package_verifier_enable is 0"
+:: 11 Wi-Fi or Bluetooth scanning off
+if defined _fxv_SL set "_fxc11=K"
+for %%k in (wifi_scan_always_enabled ble_scan_always_enabled) do if "!_fxv_S_%%k!"=="0" set "_fxc11=P"
+:: 12 system apps taken off Doze's list, Android 8+
+if defined _fxv_DZD set "_fxc12=K"
+if not "!_fxdzx!"=="0" set "_fxc12=P"
+if !SDK! GTR 0 if !SDK! LSS 26 set "_fxc12=N"
+:: 14 DeviceConfig sync frozen, Android 11+
+if "!_fxv_DCS!"=="none" set "_fxc14=K"
+if "!_fxv_DCS!"=="persistent" set "_fxc14=P"
+if "!_fxv_DCS!"=="until_reboot" set "_fxc14=P"
+if !SDK! GTR 0 if !SDK! LSS 30 set "_fxc14=N"
+if "!_fxc14!"=="P" set "_fxbn14=DeviceConfig sync frozen - feature flags stop updating"
+for /l %%i in (1,1,14) do call :_fx_tag %%i
+exit /b 0
+
+:_fx_tag
+:: %1 = card number: _fxtag<n>, the state as the list shows it, all one width.
+set "_fxw=!_fxc%~1!"
+if "!_fxw!"=="P" set "_fxtag%~1=[%y%POSSIBLE%w%]"
+if "!_fxw!"=="K" set "_fxtag%~1=[%g%ok%w%]      "
+if "!_fxw!"=="U" set "_fxtag%~1=[%b%?%w%]       "
+if "!_fxw!"=="N" set "_fxtag%~1=[%b%-%w%]       "
+if "!_fxw!"=="I" set "_fxtag%~1=[%b%i%w%]       "
+exit /b
+
+:_fx_undo_cmd
+:: %1 = a name for one change, _BKCMD = the command that puts the old state back: written into the
+:: session undo file before the change, once per session as :_tw_undo_add does, so the first record
+:: holds the original. errorlevel 1 = not recorded (the undo file could not be updated, said there).
+call :_tw_undo_ensure
+if defined _TWSEEN_fx_%~1 exit /b 0
+call :_tw_undo_prep || goto _tw_undo_broken
+>>"!EXP_UNDO!" echo :: DCX_KEY fix %~1
+call :_bk_emit EXP_UNDO
+set "_fxrc2=!errorlevel!"
+call :_tw_undo_finish
+if not "!_fxrc2!"=="0" exit /b 1
+set "_TWSEEN_fx_%~1=1"
+exit /b 0
+
+:_fx_undo_prop
+:: %1 = a property: its value at the first change of this session goes into the session undo file,
+:: as :_tw_undo_add does for a setting. errorlevel 1 = not recorded.
+call :_tw_undo_ensure
+if defined _TWSEEN_prop_%~1 exit /b 0
+call :_tw_undo_prep || goto _tw_undo_broken
+>>"!EXP_UNDO!" echo :: DCX_KEY prop %~1
+call :_fx_prop_emit %~1
+set "_fxrc2=!errorlevel!"
+call :_tw_undo_finish
+if not "!_fxrc2!"=="0" exit /b 1
+set "_TWSEEN_prop_%~1=1"
+exit /b 0
+
+:_fx_prop_emit
+:: %1 = property. Read with delayed expansion off, as :_bk_prop does, and written single-quoted for
+:: the phone's shell. The scan saw it set, so an empty answer means no answer: a DCX_SKIP comment.
+setlocal DisableDelayedExpansion
+set "_fxpk=%~1"
+set "_fxpv="
+for /f "delims=" %%v in ('adb shell getprop %~1 2^>nul ^<nul') do set "_fxpv=%%v"
+setlocal EnableDelayedExpansion
+if not defined _fxpv goto _fx_prop_skip
+set "_sv=!_fxpv:'='\''!"
+set "_BKCMD=setprop !_fxpk! '!_sv!'"
+call :_bk_emit EXP_UNDO
+if errorlevel 1 (endlocal & endlocal & exit /b 1)
+endlocal & endlocal & exit /b 0
+
+:_fx_prop_skip
+>>"!EXP_UNDO!" echo :: DCX_SKIP prop !_fxpk! - the device did not answer
+endlocal & endlocal & exit /b 1
+
+:_fx_noundo
+:: Reached when the old state of _fxitem was not recorded: it stays as it is.
+echo [%r%^^!%w%] !_fxitem! not changed: its old state could not be recorded for the undo.
+set /a DCX_VFAIL+=1
+exit /b 1
+
+:_fx_gone
+:: The check after a write got no answer: the change is not confirmed, so it counts as failed.
+echo [%r%^^!%w%] !_fxitem! - the phone did not answer the check, so the change is not confirmed.
+set /a DCX_VFAIL+=1
+exit /b 1
+
+:_fx_set
+:: %1 namespace, %2 key, %3 value or DELETE: the old value into the session undo file first, then the
+:: write and its read-back (:_put_chk). Nothing is written when the old value was not recorded.
+set "_fxitem=%~2"
+call :_tw_undo_add %~1 %~2
+if not defined _TWSEEN_%~1_%~2 goto _fx_noundo
+set "_fxwrote=1"
+call :_put_chk %~1 %~2 %~3
+exit /b
+
+:_fx_prop
+:: %1 = a property the scan found set: its value into the session undo file first, then cleared with
+:: two single quotes - an empty pair of double quotes would reach the phone as no argument at all.
+set "_fxitem=%~1"
+call :_fx_undo_prop %~1 || goto _fx_noundo
+set "_fxwrote=1"
+adb shell setprop %~1 '' <nul >nul 2>&1
+call :_prop_verify %~1 EMPTY
+exit /b
+
+:_fx_pkg_on
+:: %1 = a package the scan found disabled. The state is read now, not from that scan: 2 is pm disable,
+:: 3 is pm disable-user, 4 is pm disable-until-used. Already enabled, or no answer: left as it is.
+set "_fxitem=%~1"
+set "_fxen="
+set "_BKCMD="
+adb shell "dumpsys package %~1 | grep -m1 'User 0: ceDataInode='" <nul >"!DCX_TMP!\fxen.txt.raw" 2>nul
+find /v "" <"!DCX_TMP!\fxen.txt.raw" >"!DCX_TMP!\fxen.txt" 2>nul
+for %%e in (2 3 4 0 1) do (findstr /c:" enabled=%%e " <"!DCX_TMP!\fxen.txt") >nul 2>&1 && set "_fxen=%%e"
+if "!_fxen!"=="0" goto _fx_pkg_nowon
+if "!_fxen!"=="1" goto _fx_pkg_nowon
+if "!_fxen!"=="2" set "_BKCMD=pm disable --user 0 %~1"
+if "!_fxen!"=="3" set "_BKCMD=pm disable-user --user 0 %~1"
+if "!_fxen!"=="4" set "_BKCMD=pm disable-until-used --user 0 %~1"
+if not defined _fxen goto _fx_noundo
+call :_fx_undo_cmd pkg_%~1 || goto _fx_noundo
+set "_fxwrote=1"
+adb shell pm enable --user 0 %~1 <nul >nul 2>&1
+call :_pkg_installed %~1 -e
+if errorlevel 2 goto _fx_gone
+if errorlevel 1 (echo [%r%^^!%w%] %~1 is still not listed as enabled. & set /a DCX_VFAIL+=1 & exit /b 1)
+echo [%g%+%w%] %~1 enabled.
+set /a DCX_VOK+=1
+exit /b 0
+
+:_fx_pkg_nowon
+echo [%b%i%w%] %~1 is not disabled now - left alone.
+exit /b 0
+
+:_fx_pkg_back
+:: %1 = a system package removed for user 0: its undo line (pm uninstall -k --user 0 removes it
+:: again and keeps the data) first, then install-existing, then the installed list read again.
+set "_fxitem=%~1"
+set "_BKCMD=pm uninstall -k --user 0 %~1"
+call :_fx_undo_cmd rm_%~1 || goto _fx_noundo
+set "_fxwrote=1"
+adb shell cmd package install-existing --user 0 %~1 <nul >nul 2>&1
+call :_pkg_installed %~1
+if errorlevel 2 goto _fx_gone
+if errorlevel 1 (echo [%r%^^!%w%] %~1 is still not installed for this user. & set /a DCX_VFAIL+=1 & exit /b 1)
+echo [%g%+%w%] %~1 is back for this user.
+set /a DCX_VOK+=1
+exit /b 0
+
+:_fx_gms_ops
+:: Play services' app-ops found at ignore go back to allow. :_tw_undo_bgm records RUN_ANY_IN_BACKGROUND,
+:: RUN_IN_BACKGROUND and its Doze entry; the other three ops get a line of their own. An op
+:: whose old mode is not recorded is left as it is.
+set "_acd=!DCX_TMP!\appcheck"
+if not exist "!_acd!\" md "!_acd!" >nul 2>&1
+set "_fxbg="
+if defined _fxm_GOP_RUN_ANY_IN_BACKGROUND set "_fxbg=1"
+if defined _fxm_GOP_RUN_IN_BACKGROUND set "_fxbg=1"
+if defined _fxbg call :_tw_undo_bgm com.google.android.gms
+if defined _fxbg if errorlevel 1 if not errorlevel 2 (echo [%r%^^!%w%] Its background app-ops were not changed. & set /a DCX_VFAIL+=1 & exit /b 1)
+for %%o in (WAKE_LOCK START_FOREGROUND INSTANT_APP_START_FOREGROUND) do if defined _fxm_GOP_%%o call :_fx_undo_op %%o
+for %%o in (!_fx1ops!) do call :_fx_op_set %%o
+exit /b 0
+
+:_fx_undo_op
+:: %1 = an app-op of Play services that :_tw_undo_bgm does not cover: its old mode, once a session.
+call :_tw_undo_ensure
+if defined _TWSEEN_fx_op_%~1 exit /b 0
+call :_tw_undo_prep || goto _tw_undo_broken
+>>"!EXP_UNDO!" echo :: DCX_KEY appops com.google.android.gms %~1
+call :_ac_undo_op com.google.android.gms %~1 && set "_TWSEEN_fx_op_%~1=1"
+call :_tw_undo_finish
+exit /b 0
+
+:_fx_op_set
+:: %1 = an app-op found at ignore: set to allow when its old mode is recorded, then read back.
+set "_fxitem=app-op %~1"
+set "_fxrec="
+if "%~1"=="RUN_ANY_IN_BACKGROUND" if defined _TWSEEN_bgm_com.google.android.gms_any set "_fxrec=1"
+if "%~1"=="RUN_IN_BACKGROUND" if defined _TWSEEN_bgm_com.google.android.gms_run set "_fxrec=1"
+if defined _TWSEEN_fx_op_%~1 set "_fxrec=1"
+if not defined _fxrec goto _fx_noundo
+set "_fxwrote=1"
+adb shell cmd appops set com.google.android.gms %~1 allow <nul >nul 2>&1
+adb shell cmd appops get com.google.android.gms %~1 <nul >"!_acd!\fxop.txt" 2>nul
+call :_ac_opmode fxop %~1 _fxom _fxomu
+if "!_fxom!"=="allow" if defined _fxomu if /i not "!_fxomu!"=="allow" if /i not "!_fxomu!"=="default" (
+    echo [%r%^^!%w%] %~1 = allow landed, but a uid-level !_fxomu! still overrides it.
+    set /a DCX_VFAIL+=1
+    exit /b 1
+)
+if "!_fxom!"=="allow" (echo [%g%+%w%] %~1 = allow & set /a DCX_VOK+=1 & exit /b 0)
+if not defined _fxom goto _fx_gone
+echo [%r%^^!%w%] wanted %~1 = allow, the phone reports !_fxom!.
+set /a DCX_VFAIL+=1
+exit /b 1
+
+:_fx_gms_sb
+:: A rare, restricted or never bucket goes back to active, the old one recorded first by its name.
+:: Android may move it on at its next check; anything up to frequent counts as not held back.
+set "_fxitem=the standby bucket of com.google.android.gms"
+set "_fxsbn=" & set "_fxb0="
+adb shell am get-standby-bucket com.google.android.gms <nul >"!_fxd!\sb0.txt.raw" 2>nul
+find /v "" <"!_fxd!\sb0.txt.raw" >"!_fxd!\sb0.txt" 2>nul
+for %%n in (5 10 20 30 40 45 50) do (findstr /x /c:"%%n" <"!_fxd!\sb0.txt") >nul 2>&1 && set "_fxb0=%%n"
+if not defined _fxb0 goto _fx_noundo
+for %%n in (5 10 20 30) do if "!_fxb0!"=="%%n" goto _fx_sb_nowok
+if "!_fxb0!"=="40" set "_fxsbn=rare"
+if "!_fxb0!"=="45" set "_fxsbn=restricted"
+if "!_fxb0!"=="50" set "_fxsbn=never"
+if not defined _fxsbn goto _fx_noundo
+set "_BKCMD=am set-standby-bucket --user 0 com.google.android.gms !_fxsbn!"
+call :_fx_undo_cmd sb_gms || goto _fx_noundo
+set "_fxwrote=1"
+adb shell am set-standby-bucket --user 0 com.google.android.gms active <nul >nul 2>&1
+adb shell am get-standby-bucket com.google.android.gms <nul >"!_fxd!\sb.txt.raw" 2>nul
+find /v "" <"!_fxd!\sb.txt.raw" >"!_fxd!\sb.txt" 2>nul
+set "_fxb2="
+for %%n in (5 10 20 30 40 45 50) do (findstr /x /c:"%%n" <"!_fxd!\sb.txt") >nul 2>&1 && set "_fxb2=%%n"
+if not defined _fxb2 goto _fx_gone
+for %%n in (40 45 50) do if "!_fxb2!"=="%%n" (echo [%r%^^!%w%] The standby bucket is still !_fxb2!. & set /a DCX_VFAIL+=1 & exit /b 1)
+echo [%g%+%w%] Standby bucket !_fxb2!: not held back.
+set /a DCX_VOK+=1
+exit /b 0
+
+:_fx_sb_nowok
+echo [%b%i%w%] The standby bucket is not held back now - left alone.
+exit /b 0
+
+:_fx_gms_idle
+set "_fxitem=Play services set inactive"
+adb shell am get-inactive com.google.android.gms <nul >"!_fxd!\gia0.txt.raw" 2>nul
+find /v "" <"!_fxd!\gia0.txt.raw" >"!_fxd!\gia0.txt" 2>nul
+(findstr /i /c:"false" <"!_fxd!\gia0.txt") >nul 2>&1 && goto _fx_idle_nowok
+(findstr /i /c:"true" <"!_fxd!\gia0.txt") >nul 2>&1 || goto _fx_noundo
+set "_BKCMD=am set-inactive --user 0 com.google.android.gms true"
+call :_fx_undo_cmd gms_inactive || goto _fx_noundo
+set "_fxwrote=1"
+adb shell am set-inactive --user 0 com.google.android.gms false <nul >nul 2>&1
+adb shell am get-inactive com.google.android.gms <nul >"!_fxd!\gia.txt.raw" 2>nul
+find /v "" <"!_fxd!\gia.txt.raw" >"!_fxd!\gia.txt" 2>nul
+(findstr /i /c:"false" <"!_fxd!\gia.txt") >nul 2>&1 && (echo [%g%+%w%] Play services is not held inactive. & set /a DCX_VOK+=1 & exit /b 0)
+(findstr /i /c:"true" <"!_fxd!\gia.txt") >nul 2>&1 && (echo [%r%^^!%w%] Play services is still inactive. & set /a DCX_VFAIL+=1 & exit /b 1)
+goto _fx_gone
+
+:_fx_idle_nowok
+echo [%b%i%w%] Play services is not set inactive now - left alone.
+exit /b 0
+
+:_fx_wmread
+:: _fxwsa / _fxwda = 1 when wm size / wm density answered; _fxwso / _fxwdo = the override, taken
+:: only from a line of digits and one x, so no phone text reaches cmd.
+set "_fxwsa=" & set "_fxwda=" & set "_fxwso=" & set "_fxwdo="
+adb shell wm size <nul >"!_fxd!\ws.txt.raw" 2>nul
+find /v "" <"!_fxd!\ws.txt.raw" >"!_fxd!\ws.txt" 2>nul
+adb shell wm density <nul >"!_fxd!\wd.txt.raw" 2>nul
+find /v "" <"!_fxd!\wd.txt.raw" >"!_fxd!\wd.txt" 2>nul
+(findstr /b /c:"Physical size:" <"!_fxd!\ws.txt") >nul 2>&1 && set "_fxwsa=1"
+(findstr /b /c:"Physical density:" <"!_fxd!\wd.txt") >nul 2>&1 && set "_fxwda=1"
+(findstr /r /x /c:"Override size: [0123456789][0123456789]*x[0123456789][0123456789]*" <"!_fxd!\ws.txt") >"!_fxd!\wso.txt" 2>nul
+(findstr /r /x /c:"Override density: [0123456789][0123456789]*" <"!_fxd!\wd.txt") >"!_fxd!\wdo.txt" 2>nul
+for /f "usebackq tokens=3" %%v in ("!_fxd!\wso.txt") do set "_fxwso=%%v"
+for /f "usebackq tokens=3" %%v in ("!_fxd!\wdo.txt") do set "_fxwdo=%%v"
+exit /b 0
+
+:_fx_wm
+:: Each override the scan found: its value into the session undo file (wm size WxH, wm density N),
+:: then its reset, then both read again. A value the phone did not give now is not reset.
+call :_fx_wmread
+if defined _fx5s call :_fx_wmone size _fxwso
+if defined _fx5d call :_fx_wmone density _fxwdo
+call :_fx_wmread
+if defined _fx5s call :_fx_wmchk size _fxwsa _fxwso
+if defined _fx5d call :_fx_wmchk density _fxwda _fxwdo
+exit /b 0
+
+:_fx_wmone
+:: %1 size or density, %2 the variable holding its override read just now: undo line, then reset.
+:: _fxw_%1 = 1 once the reset was sent.
+set "_fxw_%~1="
+set "_fxitem=wm %~1"
+if not defined %~2 goto _fx_noundo
+set "_BKCMD=wm %~1 !%~2!"
+call :_fx_undo_cmd wm_%~1 || goto _fx_noundo
+set "_fxwrote=1"
+adb shell wm %~1 reset <nul >nul 2>&1
+set "_fxw_%~1=1"
+exit /b 0
+
+:_fx_wmchk
+:: %1 size or density after its reset, %2 answered, %3 the override: answered and none is a pass.
+set "_fxitem=wm %~1"
+if not defined _fxw_%~1 exit /b 0
+if not defined %~2 goto _fx_gone
+if defined %~3 (echo [%r%^^!%w%] wm %~1 is still overridden. & set /a DCX_VFAIL+=1 & exit /b 1)
+echo [%g%+%w%] wm %~1 is the phone's own again.
+set /a DCX_VOK+=1
+exit /b 0
+
+:_fx_thermal
+:: The pinned status goes into the session undo file first (override-status N pins it again), then
+:: the reset, then IsStatusOverride read again; only that line proves the reset.
+set "_fxitem=the thermal status"
+set "_fxts="
+adb shell dumpsys thermalservice <nul >"!_fxd!\th0.txt.raw" 2>nul
+find /v "" <"!_fxd!\th0.txt.raw" >"!_fxd!\th0.txt" 2>nul
+(findstr /x /c:"IsStatusOverride: false" <"!_fxd!\th0.txt") >nul 2>&1 && goto _fx_th_nowok
+(findstr /x /c:"IsStatusOverride: true" <"!_fxd!\th0.txt") >nul 2>&1 || goto _fx_noundo
+for %%s in (0 1 2 3 4 5 6) do (findstr /x /c:"Thermal Status: %%s" <"!_fxd!\th0.txt") >nul 2>&1 && set "_fxts=%%s"
+if not defined _fxts goto _fx_noundo
+set "_BKCMD=cmd thermalservice override-status !_fxts!"
+call :_fx_undo_cmd thermal || goto _fx_noundo
+set "_fxwrote=1"
+adb shell cmd thermalservice reset <nul >nul 2>&1
+adb shell dumpsys thermalservice <nul >"!_fxd!\th.txt.raw" 2>nul
+find /v "" <"!_fxd!\th.txt.raw" >"!_fxd!\th.txt" 2>nul
+(findstr /x /c:"IsStatusOverride: false" <"!_fxd!\th.txt") >nul 2>&1 && (echo [%g%+%w%] IsStatusOverride: false - the phone reports its own thermal status again. & set /a DCX_VOK+=1 & exit /b 0)
+(findstr /x /c:"IsStatusOverride: true" <"!_fxd!\th.txt") >nul 2>&1 && (echo [%r%^^!%w%] The phone still reports IsStatusOverride: true. & set /a DCX_VFAIL+=1 & exit /b 1)
+goto _fx_gone
+
+:_fx_th_nowok
+echo [%b%i%w%] The thermal status is not pinned now - left alone.
+exit /b 0
+
+:_fx_doze
+:: Each app on the removed list gets its undo line first (sys-whitelist -<pkg> takes it off again);
+:: if one cannot be recorded the reset does not run. Then the reset and dumpsys deviceidle again.
+set "_fxitem=Doze's system list"
+set "_fxdzbad=" & set "_fxin="
+adb shell "dumpsys deviceidle && echo _DCXEND" <nul >"!_fxd!\dzpre.txt.raw" 2>nul
+find /v "" <"!_fxd!\dzpre.txt.raw" >"!_fxd!\dzpre.txt" 2>nul
+(findstr /x /c:"_DCXEND" <"!_fxd!\dzpre.txt") >nul 2>&1 || goto _fx_noundo
+call :_fx_dztake
+if defined _fxdzbad goto _fx_noundo
+set "_fxdzn2=0"
+for /f "usebackq delims=" %%n in ("!_fxd!\dz.now") do set /a _fxdzn2+=1
+if "!_fxdzn2!"=="0" goto _fx_doze_clear
+for /f "usebackq delims=" %%n in ("!_fxd!\dz.now") do (set "_BKCMD=cmd deviceidle sys-whitelist -%%n" & call :_fx_undo_cmd dz_%%n || set "_fxdzbad=1")
+if defined _fxdzbad goto _fx_noundo
+set "_fxwrote=1"
+adb shell cmd deviceidle sys-whitelist reset <nul >nul 2>&1
+adb shell "dumpsys deviceidle && echo _DCXEND" <nul >"!_fxd!\dz2.txt.raw" 2>nul
+find /v "" <"!_fxd!\dz2.txt.raw" >"!_fxd!\dz2.txt" 2>nul
+(findstr /x /c:"_DCXEND" <"!_fxd!\dz2.txt") >nul 2>&1 || goto _fx_gone
+(findstr /x /c:"  Removed from whitelist system apps:" <"!_fxd!\dz2.txt") >nul 2>&1 && (echo [%r%^^!%w%] Some system apps are still off Doze's system list. & set /a DCX_VFAIL+=1 & exit /b 1)
+echo [%g%+%w%] Every system app is back on Doze's system list.
+set /a DCX_VOK+=1
+exit /b 0
+
+:_fx_doze_clear
+echo [%b%i%w%] Doze's system list has no removed apps now - left alone.
+exit /b 0
+
+:_fx_dztake
+set "_fxin="
+type nul >"!_fxd!\dz.now"
+(findstr /x /c:"  Removed from whitelist system apps:" <"!_fxd!\dzpre.txt") >nul 2>&1 || exit /b 0
+set "_fxdzp=!_fxd!\dzpre.txt"
+setlocal DisableDelayedExpansion
+for /f "usebackq delims=" %%L in ("%_fxdzp%") do (
+  set "_fxln=%%L"
+  call :_fx_dzline
+)
+endlocal & set "_fxdzbad=%_fxdzbad%"
+exit /b 0
+
+:_fx_dzline
+setlocal EnableDelayedExpansion
+if not defined _fxin goto _fx_dzhdr
+if not "!_fxln:~0,2!"=="  " goto _fx_dzout
+set "_fxnm=!_fxln!"
+for /f "tokens=* delims= " %%a in ("!_fxln!") do set "_fxnm=%%a"
+if not defined _fxnm goto _fx_dzout
+if not "!_fxnm: =!"=="!_fxnm!" goto _fx_dzout
+if not "!_fxnm::=!"=="!_fxnm!" goto _fx_dzout
+set "_fxeq=!_fxnm!"
+for /f "delims==" %%q in ("!_fxnm!") do if not "%%q"=="!_fxnm!" set "_fxeq="
+if not defined _fxeq goto _fx_dzout
+>"!_fxd!\dzone.txt" echo(!_fxnm!
+(findstr /r /x /c:"[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ][abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.]*" <"!_fxd!\dzone.txt") >nul 2>&1
+if errorlevel 1 goto _fx_dzbad
+>>"!_fxd!\dz.now" echo(!_fxnm!
+endlocal & set "_fxin=1"
+exit /b 0
+
+:_fx_dzhdr
+if "!_fxln!"=="  Removed from whitelist system apps:" (endlocal & set "_fxin=1" & exit /b 0)
+endlocal & set "_fxin="
+exit /b 0
+
+:_fx_dzbad
+endlocal & set "_fxdzbad=1" & set "_fxin="
+exit /b 0
+
+:_fx_dzout
+endlocal & set "_fxin="
+exit /b 0
+
+:_fx_dcsync
+:: The sync mode into the session undo file first (:_tw_undo_dcfgsync), then none, then read back.
+set "_fxitem=DeviceConfig sync"
+call :_tw_undo_dcfgsync
+if not defined _TWSEEN_dcfgsync goto _fx_noundo
+set "_fxwrote=1"
+adb shell device_config set_sync_disabled_for_tests none <nul >nul 2>&1
+call :_dcfgsync_read || goto _fx_gone
+if /i "!DCS_VAL!"=="none" (echo [%g%+%w%] sync_disabled_for_tests = "none" & set /a DCX_VOK+=1 & exit /b 0)
+echo [%r%^^!%w%] wanted sync mode none, the phone reports "!DCS_VAL!".
+set /a DCX_VFAIL+=1
+exit /b 1
+
+:_hb_startup
+:: Leftover check on connect (ARCH-39), from :detect_device. Once per phone boot it runs the fix
+:: list's scan and shows up to three findings by severity, here on the detection screen: the main
+:: menu stays at 29 lines, which fit a 30-row tab. Nothing is written to the phone. No check with
+:: DCX_NOHEALTH set, for a phone without a usable serial or boot id, or while it is still starting
+:: (the next connect tries again). Per phone in PROFDIR\health: <serial>.boot holds the boot id last
+:: checked, hidden_<serial>.txt the findings H hid. _hb_go = F asks for the fix list, a card number
+:: for that card.
+set "_hb_go="
+if defined DCX_NOHEALTH exit /b 0
+call :_phone_sn || exit /b 0
+call :_ra_boot || exit /b 0
+set "_hbd=!PROFDIR!\health"
+set "_hbh=!_hbd!\hidden_!_psn!.txt"
+set "_hbb=!_hbd!\!_psn!.boot"
+set "_hb_old="
+if exist "!_hbb!" set /p "_hb_old=" <"!_hbb!"
+if "!_hb_old!"=="!_ra_boot!" exit /b 0
+call :_fx_scan || exit /b 0
+if not "!_fxv_BC!"=="1" exit /b 0
+if not exist "!_hbd!\" md "!_hbd!" >nul 2>&1
+(>"!_hbb!" echo !_ra_boot!) 2>nul
+set "_hbn=0"
+for %%c in (1 2 6 9 7 8 4 5 10 14) do if "!_fxc%%c!"=="P" call :_hb_add %%c
+if "!_hbn!"=="0" exit /b 0
+echo.
+if "!_hbn!"=="1" echo [%r%^^!%w%] !_hbl1!
+if not "!_hbn!"=="1" for /l %%i in (1,1,!_hbn!) do echo [%r%^^!%w%] %%i  !_hbl%%i!
+
+:_hb_ask
+:: One line: F and H alone mean it. Several: F or H with a line's number picks that line, F alone
+:: opens the fix list, and after a hide the question comes back. Enter goes on; anything else asks again.
+if "!_hbn!"=="1" set "_hbk=" & set /p _hbk="F = open its fix   H = hide it for this phone   Enter = go on >> "
+if not "!_hbn!"=="1" set "_hbk=" & set /p _hbk="F1-F!_hbn! = open that fix   H1-H!_hbn! = hide it for this phone   F = all fixes   Enter = go on >> "
+call :_noin _hbk || goto dcx_noinput
+if not defined _hbk exit /b 0
+if "!_hbn!"=="1" if /i "!_hbk!"=="F" set "_hbk=F1"
+if "!_hbn!"=="1" if /i "!_hbk!"=="H" set "_hbk=H1"
+if /i "!_hbk!"=="F" (set "_hb_go=F" & exit /b 0)
+for /l %%i in (1,1,!_hbn!) do if /i "!_hbk!"=="F%%i" set "_hb_go=!_hbc%%i!"
+if defined _hb_go exit /b 0
+set "_hbwho=" & set "_hbwl="
+for /l %%i in (1,1,!_hbn!) do if /i "!_hbk!"=="H%%i" set "_hbwho=!_hbhk%%i!" & set "_hbwl=%%i"
+if not defined _hbwho goto _hb_ask
+if "!_hbn!"=="1" set "_hbwl="
+call :_hb_hide || exit /b 0
+timeout /t 3 /nobreak >nul
+exit /b 0
+
+:_hb_add
+:: %1 = a card the scan found: banner line _hbn, its card in _hbc<n>, unless it has no banner line (a
+:: density-only override) or is hidden for this phone; three at most.
+set "_hbkey=c%~1"
+if defined _fxcv%~1 set "_hbkey=!_hbkey!!_fxcv%~1!"
+if not defined _fxbn%~1 exit /b 0
+if exist "!_hbh!" (findstr /x /c:"!_hbkey!" <"!_hbh!") >nul 2>&1 && exit /b 0
+if !_hbn! GEQ 3 exit /b 0
+set /a _hbn+=1
+set "_hbl!_hbn!=!_fxbn%~1!"
+set "_hbc!_hbn!=%~1"
+set "_hbhk!_hbn!=!_hbkey!"
+exit /b 0
+
+:_hb_hide
+:: _hbwho = the finding H named (c<card>), _hbwl = its banner line, empty when it was the only one. It
+:: joins this phone's hidden list; the fix list still shows it. errorlevel 1 = not written, said here.
+(findstr /x /c:"!_hbwho!" <"!_hbh!") >nul 2>&1 || (>>"!_hbh!" echo !_hbwho!) 2>nul
+(findstr /x /c:"!_hbwho!" <"!_hbh!") >nul 2>&1 || goto _hb_hide_fail
+if defined _hbwl echo [%g%+%w%] Line !_hbwl! is not shown again on connect; U in Shell ^& Tools 7 brings it back.
+if not defined _hbwl echo [%g%+%w%] Not shown again on connect; U in Shell ^& Tools 7 brings it back.
+exit /b 0
+
+:_hb_hide_fail
+echo [%r%^^!%w%] Could not write !_hbh! - nothing was hidden.
+echo  Press any key . . .
+pause >nul
 exit /b 1
 :: ===================================================================
 :: Command library: ready-made adb shell commands, each with a note. Read-only ones run at once; a
@@ -1597,16 +3086,27 @@ if "!_lbrisk!"=="r" echo  Changes  nothing - it only reads.
 if "!_lbrisk!"=="c" echo  Changes  %y%the phone%w%. Undo: !_lbushow!
 if "!_lbrisk!"=="d" echo  Changes  %r%deletes data, or cannot be undone%w%.
 echo  Needs    Android API !_lbapi! or newer. This phone reports API !SDK!.
-if !SDK! GTR 0 if !SDK! LSS !_lbapi! echo  %y%This phone is older than that, so the command may not exist on it.%w%
+:: A change runs only on a phone known to be new enough: an older pm or am can read the same words as
+:: another command (before Android 13, pm clear --cache-only skips the option and wipes all data).
+set "_lbold=" & set "_lbno="
+if !SDK! GTR 0 if !SDK! LSS !_lbapi! set "_lbold=1"
+if "!SDK!"=="0" set "_lbold=1"
+if defined _lbold if not "!_lbrisk!"=="r" set "_lbno=1"
+if defined _lbold if "!_lbrisk!"=="r" echo  %y%This phone is older than that, or did not say, so the command may not exist on it.%w%
+if defined _lbno echo  %y%This phone is older than that, or did not say, so DCX will not run this change:%w%
+if defined _lbno echo  %y%an older Android can read the same words as another command that does more.%w%
 set "_lbisfav="
-findstr /x /c:"!_lbid!" "!PROFDIR!\library_favourites.txt" >nul 2>&1 && set "_lbisfav=1"
+(findstr /x /c:"!_lbid!" <"!PROFDIR!\library_favourites.txt") >nul 2>&1 && set "_lbisfav=1"
 echo.
-if defined _lbisfav echo    [R] Run    [F] Remove from favourites    [B] Back
-if not defined _lbisfav echo    [R] Run    [F] Add to favourites    [B] Back
+if defined _lbno if defined _lbisfav echo    [F] Remove from favourites    [B] Back
+if defined _lbno if not defined _lbisfav echo    [F] Add to favourites    [B] Back
+if not defined _lbno if defined _lbisfav echo    [R] Run    [F] Remove from favourites    [B] Back
+if not defined _lbno if not defined _lbisfav echo    [R] Run    [F] Add to favourites    [B] Back
 choice /c:RFB /n >nul
 if errorlevel 3 goto cmdlib_list
 if errorlevel 2 goto cmdlib_favtoggle
 if not errorlevel 1 goto cmdlib_list
+if defined _lbno goto cmdlib_show
 if not "!_lbx:{PKG}=!"=="!_lbx!" goto cmdlib_askpkg
 
 :cmdlib_numcheck
@@ -1744,15 +3244,15 @@ if not exist "!PROFDIR!\" md "!PROFDIR!" >nul 2>&1
 set "_lbfav=!PROFDIR!\library_favourites.txt"
 if defined _lbisfav goto cmdlib_favdel
 >>"!_lbfav!" echo !_lbid!
-findstr /x /c:"!_lbid!" "!_lbfav!" >nul 2>&1 && goto cmdlib_show
+(findstr /x /c:"!_lbid!" <"!_lbfav!") >nul 2>&1 && goto cmdlib_show
 echo  [%r%^^!%w%] Could not write !_lbfav!
 pause >nul
 goto cmdlib_show
 
 :cmdlib_favdel
-findstr /v /x /c:"!_lbid!" "!_lbfav!" >"!_lbfav!.tmp" 2>nul
+(findstr /v /x /c:"!_lbid!" <"!_lbfav!") >"!_lbfav!.tmp" 2>nul
 move /y "!_lbfav!.tmp" "!_lbfav!" >nul 2>&1
-findstr /x /c:"!_lbid!" "!_lbfav!" >nul 2>&1 || goto cmdlib_show
+(findstr /x /c:"!_lbid!" <"!_lbfav!") >nul 2>&1 || goto cmdlib_show
 echo  [%r%^^!%w%] Could not update !_lbfav!
 pause >nul
 goto cmdlib_show
@@ -1762,7 +3262,7 @@ goto cmdlib_show
 :: own text, read by a child findstr that names the path variable, so the path is not re-parsed.
 for /f "delims==" %%v in ('set _lb_ 2^>nul') do set "%%v="
 set "_lbn=0"
-for /f "tokens=2-8 delims=~" %%a in ('findstr /b /c:"::LIB~" "%%DCX_SELF%%" 2^>nul') do (
+for /f "tokens=2-8 delims=~" %%a in ('^(findstr /b /c:"::LIB~" ^<"%%DCX_SELF%%"^) 2^>nul') do (
     set /a _lbn+=1
     set "_lb_id[!_lbn!]=%%a"
     set "_lb_c[!_lbn!]=%%b"
@@ -1831,7 +3331,6 @@ set "_lbts=%_lbts:.=-%"
 set "_lbts=%_lbts:,=-%"
 set "_lbts=%_lbts: =_%"
 exit /b
-
 :: ===================================================================
 :: Bootloader info: reboots a USB phone into its bootloader, reads the bootloader's own facts with
 :: fastboot getvar (read-only: the protocol defines getvar as reading a variable), shows them and
@@ -1932,7 +3431,7 @@ set "_fbargs=-s !_fbser! getvar product getvar variant getvar serialno getvar se
 set "_fbout=!_fbd!\vars.txt"
 call :_fb_run 20
 if "!_fbrc!"=="124" goto fbinfo_hung
-findstr /b /c:"Finished." "!_fbout!" >nul 2>&1 || goto fbinfo_readfail
+(findstr /b /c:"Finished." <"!_fbout!") >nul 2>&1 || goto fbinfo_readfail
 cls
 title Bootloader info - !_fbser!
 call :logo
@@ -1940,9 +3439,9 @@ echo  %b%What the bootloader reports%w%   ^("not reported" = this bootloader doe
 echo.
 for %%v in (product variant serialno secure unlocked is-userspace current-slot slot-count version-bootloader version-baseband battery-voltage battery-soc-ok) do call :_fb_show %%v
 echo.
-findstr /x /c:"unlocked: yes" "!_fbout!" >nul 2>&1 && echo  %y%Unlocked:%w% this bootloader accepts any image. Locking it again wipes the phone.
-findstr /x /c:"unlocked: no" "!_fbout!" >nul 2>&1 && echo  Locked: only images signed by the maker boot.
-findstr /x /c:"is-userspace: yes" "!_fbout!" >nul 2>&1 && echo  This is fastbootd, Android's own fastboot - not the bootloader itself.
+(findstr /x /c:"unlocked: yes" <"!_fbout!") >nul 2>&1 && echo  %y%Unlocked:%w% this bootloader accepts any image. Locking it again wipes the phone.
+(findstr /x /c:"unlocked: no" <"!_fbout!") >nul 2>&1 && echo  Locked: only images signed by the maker boot.
+(findstr /x /c:"is-userspace: yes" <"!_fbout!") >nul 2>&1 && echo  This is fastbootd, Android's own fastboot - not the bootloader itself.
 echo.
 echo    [R] Reboot to Android    [S] Save the full list ^(getvar all^) to dcx_logs    [L] Leave it here
 :: Only R reboots: Ctrl+C makes choice return 0, which leaves the phone where it is.
@@ -1977,7 +3476,7 @@ echo  Rebooting to Android...
 set "_fbargs=-s !_fbser! reboot"
 set "_fbout=!_fbd!\reboot.txt"
 call :_fb_run 15
-findstr /c:"OKAY" "!_fbout!" >nul 2>&1 || goto fbinfo_bootfail
+(findstr /c:"OKAY" <"!_fbout!") >nul 2>&1 || goto fbinfo_bootfail
 echo  [%g%+%w%] The bootloader accepted the reboot. Waiting for Android - up to 2 minutes.
 set "_fbw=0"
 
@@ -2039,7 +3538,7 @@ goto fbinfo_end
 
 :fbinfo_wifi
 echo  [%r%^^!%w%] The phone is connected over Wi-Fi ^(!_fbadb!^). The bootloader only talks over USB:
-echo      plug in the cable, pick the USB entry under Wireless ADB - Select target, and retry.
+echo      plug in the cable, type the USB phone's number in Wireless ADB, and retry.
 goto fbinfo_end
 
 :fbinfo_rebootfail
@@ -2086,7 +3585,7 @@ exit /b
 
 :_fb_show
 :: %1 = a getvar name. Prints the phone's own line for it from the output file, or not reported.
-findstr /b /c:"%~1: " "!_fbout!" 2>nul || echo %~1: not reported
+(findstr /b /c:"%~1: " <"!_fbout!") 2>nul || echo %~1: not reported
 exit /b
 
 :_fb_run
@@ -2100,6 +3599,8 @@ set "DCX_FBX=!_fbexe!"
 set "DCX_FBA=!_fbargs!"
 set "DCX_FBO=!_fbout!"
 set "DCX_FBT=%~1"
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
 powershell -NoProfile -Command "$p = Start-Process -FilePath $env:DCX_FBX -ArgumentList $env:DCX_FBA -NoNewWindow -PassThru -RedirectStandardError ($env:DCX_FBO + '.raw') -RedirectStandardOutput ($env:DCX_FBO + '.out'); $null = $p.Handle; if (-not $p.WaitForExit([int]$env:DCX_FBT * 1000)) { $p.Kill(); exit 124 }; exit $p.ExitCode" <nul
 set "_rc=!errorlevel!"
 :: PowerShell resets the code page. chcp gets its own empty input: it reads a redirected one to the end.
@@ -2114,7 +3615,6 @@ exit /b
 :: path: carried out through endlocal & set, it would lose a ! to the caller's delayed expansion.
 for %%f in (fastboot.exe) do if not "%%~$PATH:f"=="" set "_fbexe=fastboot.exe"
 exit /b
-
 :: ===================================================================
 :: Sideload an update: sends an OTA package to the phone's recovery with adb sideload. In sideload
 :: mode recovery answers success to adb whatever the install did, so adb's exit 0 only proves the
@@ -2181,15 +3681,18 @@ if defined _slh echo  SHA-256   !_slh!
 if defined _slh echo            Compare it with the checksum on the page you downloaded it from.
 if not defined _slh echo  [%y%WARN%w%] certutil could not hash the file - check it yourself before sending.
 echo.
-:: The build before the update, so the result can be checked once Android is back.
+:: The build before the update, so the result can be checked once Android is back. Only Android's own
+:: answer counts: a custom recovery's root shell answers getprop with the recovery's fingerprint.
 set "_slbefore="
-adb shell getprop ro.build.fingerprint <nul >"!_sld!\before.txt" 2>nul
+call :_sl_state
+if "!_slst!"=="device" adb shell getprop ro.build.fingerprint <nul >"!_sld!\before.txt" 2>nul
+if not "!_slst!"=="device" type nul >"!_sld!\before.txt"
 for %%F in ("!_sld!\before.txt") do if %%~zF GTR 1 set "_slbefore=1"
 if defined _slbefore echo  Build now: & type "!_sld!\before.txt"
 if not defined _slbefore echo  The build cannot be read now, so DCX cannot check the result later - read the phone's screen.
 set "_slbat="
 adb shell dumpsys battery <nul >"!_sld!\bat.txt" 2>nul
-for /f "tokens=2 delims=:" %%a in ('findstr /r /c:"^ *level: *[0-9][0-9]*" "%%DCX_TMP%%\sideload\bat.txt" 2^>nul') do set "_slbat=%%a"
+for /f "tokens=2 delims=:" %%a in ('^(findstr /r /c:"^ *level: *[0-9][0-9]*" ^<"%%DCX_TMP%%\sideload\bat.txt"^) 2^>nul') do set "_slbat=%%a"
 if defined _slbat set "_slbat=!_slbat: =!"
 if defined _slbat for /f "delims=" %%x in ("!_slbat!") do set "_slbat=%%x"
 if defined _slbat for /f "delims=0123456789" %%x in ("!_slbat!") do set "_slbat="
@@ -2251,7 +3754,7 @@ goto sideload_end
 :sideload_confirm
 echo.
 echo  [%g%+%w%] The phone is in sideload mode.
-echo  Send !slf! to !_slser! now? The phone checks it, then installs it. This takes several minutes.
+echo  Send it to !_slser! now? The phone checks it, then installs it - several minutes.
 echo  Answer within 5 minutes: recovery stops waiting for the package after that.
 echo    [Y] Send it    [N] Cancel
 :: Ctrl+C makes choice return 0, so not errorlevel 1 goes where N goes.
@@ -2272,9 +3775,9 @@ goto sideload_check
 
 :sideload_xferfail
 :: Only adb's own words tell these apart; each needs a different answer.
-findstr /c:"sideload connection failed" "!_sld!\err.txt" >nul 2>&1 && goto sideload_nosend
-findstr /c:"failed to stat file" /c:"failed to open file" "!_sld!\err.txt" >nul 2>&1 && goto sideload_nofile
-findstr /c:"failed to read command:" "!_sld!\err.txt" >nul 2>&1 && goto sideload_unknown
+(findstr /c:"sideload connection failed" <"!_sld!\err.txt") >nul 2>&1 && goto sideload_nosend
+(findstr /c:"failed to stat file" /c:"failed to open file" <"!_sld!\err.txt") >nul 2>&1 && goto sideload_nofile
+(findstr /c:"failed to read command:" <"!_sld!\err.txt") >nul 2>&1 && goto sideload_unknown
 echo  [%r%^^!%w%] The transfer stopped ^(adb exit !_slrc!^). If the phone had started installing, the
 echo      result is unknown: read its screen, then pick "Reboot system now" on it.
 goto sideload_check
@@ -2362,7 +3865,7 @@ goto sideload_ask
 
 :sideload_wifi
 echo  [%r%^^!%w%] The phone is connected over Wi-Fi ^(!ANDROID_SERIAL!^). Recovery only talks over USB:
-echo      plug in the cable, pick the USB entry under Wireless ADB - Select target, and retry.
+echo      plug in the cable, type the USB phone's number in Wireless ADB, and retry.
 goto sideload_end
 
 :sideload_notmp
@@ -2424,13 +3927,13 @@ if not "!_slx:~63,1!"=="" if "!_slx:~64!"=="" (
     set "_slh=!_slx!"
 )
 exit /b
-
 :: ===================================================================
 :: Logcat capture: the crash log the phone keeps, or a recording made while you reproduce a problem.
 :: A recording is adb logcat in a hidden process started by PowerShell, which hands back its PID; Q
 :: stops exactly that process, after checking it is still adb.exe. Nothing goes by window title:
 :: with Windows Terminal as the console, the title belongs to the terminal itself. The PID is also
-:: kept in dcx_logs, so a recording a closed window left running is stopped on the next visit.
+:: kept in dcx_logs, one file per window, so a recording a closed window left running is stopped on
+:: the next visit, and one that another open window is making is left alone.
 :: ===================================================================
 :logcap
 cls
@@ -2478,7 +3981,8 @@ echo.
 if "!_lclines!"=="0" echo  The crash log is empty: nothing crashed since the phone started, or since it was cleared.
 if "!_lclines!"=="0" goto logcap_view
 echo  !_lclines! lines, !_lcfat! app crash^(es^). The apps that crashed:
-findstr /c:"Process: " "!_lcf!" 2>nul
+(findstr /c:"Process: " <"!_lcf!") 2>nul
+(findstr /r /c:" F DEBUG *: pid: [0-9]*, tid: [0-9]*, name: .*>>> .* <<<" <"!_lcf!") 2>nul
 goto logcap_view
 
 :logcap_crash_fail
@@ -2507,7 +4011,7 @@ set "_pmuid=" & set "_pminst="
 :: pm list packages -U exists from Android 8; older phones are checked with pm path and get no uid.
 if !SDK! GEQ 26 call :_pm_uid
 if !SDK! LSS 26 adb shell pm path !_PKGCHK! <nul >"!DCX_TMP!\lcpath.txt" 2>nul
-if !SDK! LSS 26 findstr /b /c:"package:" "!DCX_TMP!\lcpath.txt" >nul 2>&1 && set "_pminst=1"
+if !SDK! LSS 26 (findstr /b /c:"package:" <"!DCX_TMP!\lcpath.txt") >nul 2>&1 && set "_pminst=1"
 if not defined _pminst goto logcap_nopkg
 set "_lcpkg=!_PKGCHK!"
 goto logcap_rec
@@ -2524,7 +4028,7 @@ goto logcap_end
 set "_lcpkg=" & set "_pmuid="
 
 :logcap_rec
-:: One app: Android 12+ filters on the phone (--uid); 7-11 adds the uid column and DCX filters the
+:: One app: Android 12+ filters on the phone (--uid); 8-11 adds the uid column and DCX filters the
 :: saved file afterwards; older Android cannot tell apps apart in its log.
 set "_lcmode=all"
 if defined _lcpkg if defined _pmuid if !SDK! GEQ 31 set "_lcmode=uid"
@@ -2579,20 +4083,24 @@ echo  Stopped after !_pmelt!.
 
 :logcap_done
 title Logcat capture
-del "!LOGDIR!\.recording.pid" >nul 2>&1
-set "_lcpid="
+del "!LOGDIR!\.recording_!DCX_SID!.pid" >nul 2>&1
+set "_lcpid=" & set "_lcalln="
 for %%F in ("!_lcf!") do if %%~zF EQU 0 if exist "!_lcf!.err" type "!_lcf!.err"
 del "!_lcf!.err" >nul 2>&1
 if not "!_lcmode!"=="col" goto logcap_sum
-:: Android 7-11: keep the app's own lines, matched on the uid column right after the time.
+:: Android 8-11: keep the app's own lines, matched on the uid column right after the time: the uid
+:: right-aligned in 5 columns, then the pid. -v threadtime turns the colon after it into a space
+:: (logprint), other formats keep the colon, so either is matched.
+call :_lc_count
+set "_lcalln=!_lclines!"
 set "_lcall=!_lcf!"
 set "_lcf=!LOGDIR!\logcat_!_lcpkg!_!_lbts!_app.txt"
 :: /b anchors the match: a ^ on a line holding !var! is eaten by delayed expansion. logcat prints
 :: uids 10000-10009 by their 5-letter names, u0_a0 .. u0_a9, so those are matched by name too.
 set "_lcun="
 if !_pmuid! GEQ 10000 if !_pmuid! LEQ 10009 set /a "_lcun=_pmuid-10000"
-if defined _lcun findstr /b /r /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *!_pmuid! " /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *u0_a!_lcun! " "!_lcall!" >"!_lcf!" 2>nul
-if not defined _lcun findstr /b /r /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *!_pmuid! " "!_lcall!" >"!_lcf!" 2>nul
+if defined _lcun (findstr /b /r /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *!_pmuid![: ]" /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *u0_a!_lcun![: ]" <"!_lcall!") >"!_lcf!" 2>nul
+if not defined _lcun (findstr /b /r /c:"[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]\.[0-9]* *!_pmuid![: ]" <"!_lcall!") >"!_lcf!" 2>nul
 echo  The whole log is in !_lcall!
 
 :logcap_sum
@@ -2600,7 +4108,13 @@ call :_lc_count
 echo.
 if defined _lcpkg echo  !_lclines! lines from !_lcpkg!, !_lcfat! crash^(es^) - saved as !_lcf!
 if not defined _lcpkg echo  !_lclines! lines, !_lcfat! app crash^(es^), !_lcanr! ANR^(s^) - saved as !_lcf!
-if "!_lclines!"=="0" echo  Nothing was logged. If the app was idle, keep it busy while recording.
+set "_lcnone=1"
+if not "!_lclines!"=="0" set "_lcnone="
+if defined _lcnone if defined _lcalln if not "!_lcalln!"=="0" set "_lcnone=app"
+if "!_lcnone!"=="1" echo  Nothing was logged. If the app was idle, keep it busy while recording.
+if "!_lcnone!"=="app" echo  None of the !_lcalln! lines in the whole log came from the app:
+if "!_lcnone!"=="app" echo    !_lcpkg!
+if "!_lcnone!"=="app" echo  If it was idle, keep it busy while recording.
 
 :logcap_view
 echo.
@@ -2619,7 +4133,7 @@ goto logcap_view
 
 :logcap_startfail
 echo  [%r%^^!%w%] The recording did not start: PowerShell could not run adb in the background.
-del "!LOGDIR!\.recording.pid" >nul 2>&1
+del "!LOGDIR!\.recording_!DCX_SID!.pid" >nul 2>&1
 
 :logcap_end
 echo.
@@ -2628,33 +4142,40 @@ pause >nul
 goto logcap
 
 :_lc_count
-:: Counts in the file _lcf: _lclines lines, _lcfat app crashes (FATAL EXCEPTION), _lcanr ANRs. The
-:: child commands name the path variable and read it through a redirect, with no pipe: each side of
-:: a pipe is one more cmd, which would expand a %NAME% pair in the path again.
+:: Counts in the file _lcf: _lclines lines, _lcfat app crashes (FATAL EXCEPTION, and the native
+:: crash header debuggerd writes: F DEBUG ... >>> package <<<), _lcanr ANRs. The child commands name
+:: the path variable and read it through a redirect, with no pipe: each side of a pipe is one more
+:: cmd, which would expand a %NAME% pair in the path again.
 set "DCX_LCF=!_lcf!"
 set "_lclines=0" & set "_lcfat=0" & set "_lcanr=0"
 for /f %%c in ('find /c /v "" ^<"%%DCX_LCF%%" 2^>nul') do set "_lclines=%%c"
 for /f %%c in ('find /c "FATAL EXCEPTION" ^<"%%DCX_LCF%%" 2^>nul') do set "_lcfat=%%c"
+for /f "delims=" %%c in ('findstr /r /c:" F DEBUG *: pid: [0-9]*, tid: [0-9]*, name: .*>>> .* <<<" ^<"%%DCX_LCF%%" 2^>nul') do set /a _lcfat+=1
 for /f %%c in ('find /c "ANR in " ^<"%%DCX_LCF%%" 2^>nul') do set "_lcanr=%%c"
 set "DCX_LCF="
 exit /b
 
 :_lc_start
-:: Starts adb with _lcargs as a hidden process writing to _lcf. _lcpid = its PID, also written to
-:: dcx_logs\.recording.pid. errorlevel 1 if it did not start.
+:: Starts adb with _lcargs as a hidden process writing to _lcf. _lcpid = its PID, written with the
+:: PID of this DCX window's cmd.exe (PowerShell's parent) to dcx_logs\.recording_<window id>.pid.
+:: errorlevel 1 if it did not start.
 set "_lcpid="
 set "DCX_LCX=!DCX_ADB!"
 if not defined DCX_LCX set "DCX_LCX=adb.exe"
 set "DCX_LCA=!_lcargs!"
 set "DCX_LCF=!_lcf!"
-set "DCX_LCP=!LOGDIR!\.recording.pid"
+set "DCX_LCP=!LOGDIR!\.recording_!DCX_SID!.pid"
 del "!DCX_LCP!" >nul 2>&1
-powershell -NoProfile -Command "try { $p = Start-Process -FilePath $env:DCX_LCX -ArgumentList $env:DCX_LCA -WindowStyle Hidden -PassThru -RedirectStandardOutput $env:DCX_LCF -RedirectStandardError ($env:DCX_LCF + '.err'); [IO.File]::WriteAllText($env:DCX_LCP, [string]$p.Id) } catch { if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }; exit 1 }" <nul
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
+powershell -NoProfile -Command "try { $p = Start-Process -FilePath $env:DCX_LCX -ArgumentList $env:DCX_LCA -WindowStyle Hidden -PassThru -RedirectStandardOutput $env:DCX_LCF -RedirectStandardError ($env:DCX_LCF + '.err'); $o = ''; try { $o = [string](Get-WmiObject Win32_Process -Filter ('ProcessId=' + $PID)).ParentProcessId } catch { }; [IO.File]::WriteAllText($env:DCX_LCP, [string]$p.Id + ' ' + $o) } catch { if ($p) { Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue }; exit 1 }" <nul
 :: PowerShell resets the code page. chcp gets its own empty input: it reads a redirected one to the end.
 chcp 65001 >nul <nul
 set "DCX_LCX=" & set "DCX_LCA=" & set "DCX_LCF="
 if not exist "!DCX_LCP!" exit /b 1
-set /p _lcpid=<"!DCX_LCP!"
+set "_lcl="
+set /p _lcl=<"!DCX_LCP!"
+if defined _lcl for /f "tokens=1" %%a in ("!_lcl!") do set "_lcpid=%%a"
 call :_lib_num _lcpid || (set "_lcpid=" & exit /b 1)
 exit /b 0
 
@@ -2663,7 +4184,7 @@ exit /b 0
 :: so its answer is read instead.
 if not defined _lcpid exit /b 1
 tasklist /fi "PID eq !_lcpid!" /fi "IMAGENAME eq adb.exe" /nh <nul >"!DCX_TMP!\lcalive.txt" 2>nul
-findstr /i /c:"adb.exe" "!DCX_TMP!\lcalive.txt" >nul 2>&1
+(findstr /i /c:"adb.exe" <"!DCX_TMP!\lcalive.txt") >nul 2>&1
 exit /b
 
 :_lc_stop
@@ -2674,20 +4195,46 @@ timeout /t 1 /nobreak >nul
 exit /b 0
 
 :_lc_leftover
-:: A recording a closed DCX window left running is stopped here. One that another DCX window is
-:: making right now would be stopped too - the PID file cannot tell them apart.
-if not exist "!LOGDIR!\.recording.pid" exit /b
-set "_lcpid="
-set /p _lcpid=<"!LOGDIR!\.recording.pid"
-call :_lib_num _lcpid || set "_lcpid="
+:: A recording a closed DCX window left running is stopped here. Each window's file holds the adb
+:: PID and the PID of the window's cmd.exe: while that cmd.exe runs, the recording is that window's
+:: and is left alone. This window's own file, and one from an older DCX (.recording.pid, no
+:: window PID), are leftovers. dir lists bare names, so no path is parsed again.
 set "_lcwas="
-if defined _lcpid call :_lc_alive && set "_lcwas=1"
+set "DCX_LCD=!LOGDIR!"
+for /f "delims=" %%n in ('dir /b /a-d "%%DCX_LCD%%\.recording*.pid" 2^>nul ^<nul') do call :_lc_left1 "%%n"
+set "DCX_LCD="
 if defined _lcwas echo  [%b%i%w%] An earlier recording was still running - it is stopped now.
 if defined _lcwas echo.
-if defined _lcwas call :_lc_stop
-del "!LOGDIR!\.recording.pid" >nul 2>&1
 set "_lcpid="
 exit /b
+
+:_lc_left1
+:: %1 = a file name from dcx_logs: .recording.pid or .recording_<window id>.pid.
+set "_lcpid=" & set "_lcown=" & set "_lcl="
+set /p _lcl=<"!LOGDIR!\%~1"
+if defined _lcl for /f "tokens=1,2" %%a in ("!_lcl!") do ( set "_lcpid=%%a" & set "_lcown=%%b" )
+call :_lib_num _lcpid || set "_lcpid="
+if defined _lcown call :_lib_num _lcown || set "_lcown="
+if /i "%~1"==".recording_!DCX_SID!.pid" set "_lcown="
+if defined _lcown tasklist /fi "PID eq !_lcown!" /fi "IMAGENAME eq cmd.exe" /nh <nul >"!DCX_TMP!\lcown.txt" 2>nul
+if defined _lcown (findstr /i /c:"cmd.exe" <"!DCX_TMP!\lcown.txt") >nul 2>&1 && exit /b
+if defined _lcpid call :_lc_alive && call :_lc_same "%~1" && ( set "_lcwas=1" & call :_lc_stop )
+del "!LOGDIR!\%~1" >nul 2>&1
+exit /b
+
+:_lc_same
+:: %1 = that .pid file's name. errorlevel 0 when process _lcpid started before the file was written.
+:: Windows reuses a PID once its process ends, and a process started later is another one - perhaps
+:: the adb server other tools share.
+set "DCX_LCPID=!_lcpid!"
+set "DCX_LCPF=!LOGDIR!\%~1"
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
+powershell -NoProfile -Command "try { $p = Get-Process -Id ([int]$env:DCX_LCPID) -ErrorAction Stop; $f = Get-Item -LiteralPath $env:DCX_LCPF -ErrorAction Stop; if ($p.StartTime -le $f.LastWriteTime.AddSeconds(2)) { exit 0 } } catch { }; exit 1" <nul >nul 2>&1
+set "_lcsr=!errorlevel!"
+chcp 65001 >nul <nul
+set "DCX_LCPID=" & set "DCX_LCPF="
+exit /b !_lcsr!
 
 :exitscript
 @echo off
@@ -2711,6 +4258,7 @@ exit /b
 :_tmp_cleanup
 :: Removes this window's scratch folder, deleting known files by name. A kept compile log stays,
 :: and so does its folder - rd without /s removes only an empty one. X or Ctrl+C skips this.
+if defined _AN call :_anim_quit
 call :_cp_restore
 if not defined DCX_TMP exit /b
 if not exist "!DCX_TMP!\" exit /b
@@ -2726,7 +4274,13 @@ if exist "!DCX_TMP!\cmdlib\" rd /s /q "!DCX_TMP!\cmdlib" >nul 2>&1
 if exist "!DCX_TMP!\fastboot\" rd /s /q "!DCX_TMP!\fastboot" >nul 2>&1
 if exist "!DCX_TMP!\sideload\" rd /s /q "!DCX_TMP!\sideload" >nul 2>&1
 if exist "!DCX_TMP!\broken\" rd /s /q "!DCX_TMP!\broken" >nul 2>&1
+if exist "!DCX_TMP!\fixlib\" rd /s /q "!DCX_TMP!\fixlib" >nul 2>&1
 del "!DCX_TMP!\mdns.txt" "!DCX_TMP!\mdns_ok.txt" "!DCX_TMP!\pair.txt" "!DCX_TMP!\connect.txt" >nul 2>&1
+del "!DCX_TMP!\devs.txt" "!DCX_TMP!\devs_ok.txt" "!DCX_TMP!\devl.txt" "!DCX_TMP!\devl_ok.txt" "!DCX_TMP!\mdnschk.txt" "!DCX_TMP!\tcpip.txt" "!DCX_TMP!\disc.txt" >nul 2>&1
+del "!DCX_TMP!\state.txt" "!DCX_TMP!\isconn.txt" "!DCX_TMP!\route_w.txt" "!DCX_TMP!\route_s.txt" "!DCX_TMP!\model_ok.txt" "!DCX_TMP!\pair1.txt" "!DCX_TMP!\pd_d.txt" >nul 2>&1
+del "!DCX_TMP!\qrpair.ps1" "!DCX_TMP!\qr_half.txt" "!DCX_TMP!\qr_big.txt" "!DCX_TMP!\qr_meta.txt" "!DCX_TMP!\qr_err.txt" >nul 2>&1
+del "!DCX_TMP!\qr_found.txt" "!DCX_TMP!\qr_browse_err.txt" "!DCX_TMP!\qr_heard.txt" >nul 2>&1
+del "!DCX_TMP!\qr_ports.txt" "!DCX_TMP!\qr_ports_err.txt" "!DCX_TMP!\qr_env.txt" "!DCX_TMP!\qr_env_err.txt" >nul 2>&1
 del "!DCX_TMP!\lcalive.txt" "!DCX_TMP!\logview.txt" "!DCX_TMP!\lcpath.txt" "!DCX_TMP!\lbnow.txt" >nul 2>&1
 del "!DCX_TMP!\bench.txt" "!DCX_TMP!\usb.txt" "!DCX_TMP!\bklist.txt" "!DCX_TMP!\bkpick.txt" "!DCX_TMP!\pkchk.txt" "!DCX_TMP!\exp_list.txt" >nul 2>&1
 rd "!DCX_TMP!" >nul 2>&1
@@ -2772,377 +4326,2160 @@ if errorlevel 2 goto menu
 if not errorlevel 1 goto menu
 adb reboot <nul
 timeout /t 1 /nobreak > nul
-:: Disconnect only this phone, and only on Wi-Fi: a bare adb disconnect drops every Wi-Fi device.
-:: Test defined first: on an undefined variable the colon substitution yields literal text.
-if not defined ANDROID_SERIAL goto menu
-if "!ANDROID_SERIAL!"=="!ANDROID_SERIAL::=!" goto menu
+:: Disconnect only this phone, and only on Wi-Fi - its ip:port, or the network name Wireless ADB
+:: connects by: a bare adb disconnect drops every Wi-Fi device.
+call :_wifi_ser ANDROID_SERIAL || goto menu
 adb disconnect !ANDROID_SERIAL!
 goto menu
 :: ===================================================================
-:: Wireless ADB - pair, connect and manage Wi-Fi debugging
-:: Android 11+: pair once per PC, then connect on the main screen's port, which changes on reboot.
-:: Android 10 and older: option [3] over USB switches adbd to TCP port 5555.
+:: Wireless ADB - pair with QR code (Q on the hub)
+:: Android 11+ "Pair device with QR code": DCX draws a code holding a pairing name and password, the
+:: phone scans it and announces a pairing service under that name, and DCX pairs with the password.
+:: Two searches look for that announcement: adb's own, and DCX's own query (the ::QR~ PowerShell at the
+:: end of this file), which also asks the phone directly by its IP. After pairing, _wq_paired connects
+:: it and the hub shows the result. Often blocked by a VPN on this PC or a virtual machine's NAT.
+:wadb_qr
+:: Android 11+ "Pair device with QR code": the phone scans WIFI:T:ADB;S:<name>;P:<password>;; and then
+:: announces a pairing service under that name on the network; DCX watches adb's search for it and
+:: pairs with the password. The code is drawn by the PowerShell kept in this file's ::QR~ lines.
+cls
+title Wireless ADB : pair with QR code
+call :logo
+:: Two searches look for the phone's answer: adb's own, when its mDNS works, and DCX's own query
+:: through Windows' sockets (the ::QR~ script in browse mode), which needs neither adb's discovery nor
+:: a firewall rule, since the phone answers it by unicast.
+set "_wqnoadb="
+adb mdns check <nul >"!DCX_TMP!\mdnschk.txt" 2>&1
+(findstr /b /c:"mdns daemon version" <"!DCX_TMP!\mdnschk.txt") >nul 2>&1 || set "_wqnoadb=1"
+set "_wqbig="
+if not defined _wq_max set "_wq_max=45"
+:: A visit from the hub starts with no typed IP; R on the timeout screen hands its one over in _wqkeep.
+set "_wqtyped=!_wqkeep!" & set "_wqpairip=" & set "_wqkeep="
+call :_wq_make || goto wadb_qr_nocode
+set "_wqn=0"
+set "_wqseen=-" & set "_wqwin=-" & set "_wqtold=" & set "_wqseen1="
+
+:wadb_qr_show
+cls
+title Wireless ADB : pair with QR code
+echo  On the phone: Developer options -^> Wireless debugging -^> %g%Pair device with QR code%w%,
+echo  then point its camera at this code. Keep that screen open until DCX says it is paired.
+echo.
+if defined _wqbig (type "!DCX_TMP!\qr_big.txt") else (type "!DCX_TMP!\qr_half.txt")
+echo.
+echo  Waiting for the phone - each look takes a few seconds; the title counts what the last look saw.
+echo  Not showing up? I, then the IP from the phone's Wireless debugging screen: DCX asks it directly.
+if defined _wqtyped echo  Also asking !_wqtyped! directly.
+call :_wq_envsay show
+echo  %y%Note: QR pairing may not work while a VPN is connected or when Windows runs in a virtual machine.%w%
+if defined _wqbig echo  The big code needs a window about 46 rows tall: is its top cut off? B for the smaller one.
+echo  B = a bigger or smaller code   R = a new code   I = type the phone's IP   Q = stop
+
+:wadb_qr_wait
+set /a _wqn+=1
+:: A cycle is the 2 s tick plus the searches, about 4 s in all.
+set /a _wqleft=(_wq_max-_wqn)*4
+title Wireless ADB : pair with QR code - waiting, about !_wqleft! s left, adb sees !_wqseen!, Windows sees !_wqwin! service(s) - Q = stop
+:: A pairing service that is not the one on screen is worth a line, once per code.
+if defined _wqseen1 if not defined _wqtold (
+    echo  A pairing service was seen: !_wqseen1!
+    echo  It is not the code on screen ^(!_wqname!^). If the phone still spins on a code from before,
+    echo  cancel that on the phone and scan this code.
+    set "_wqtold=1"
+)
+:: choice returns at once on a key, else after 2 s with the default C (keep looking).
+choice /c BRQIC /n /t 2 /d C >nul
+if errorlevel 5 goto wadb_qr_poll
+if errorlevel 4 goto wadb_qr_ip
+if errorlevel 3 goto _wq_back
+if errorlevel 2 goto wadb_qr_new
+if errorlevel 1 goto wadb_qr_size
+:: Ctrl+C makes choice return 0; treat it as stop.
+goto _wq_back
+
+:wadb_qr_poll
+set "_wqipn=0"
+set "_wqseen1=" & set "_wqold="
+:: Every third look also asks each other address of this PC's home network directly (unless an IP
+:: was typed): where multicast does not get through, that still finds the phone.
+set "_wqsweep="
+set /a _wqsm=_wqn %% 3
+if not defined _wqtyped if "!_wqsm!"=="2" set "_wqsweep=1"
+if defined _wqnoadb goto wadb_qr_poll_win
+call :_wh_mread
+:: Everything adb's search holds, any type: shown in the title, and on the timeout screen.
+set "_wqseen=0"
+if exist "!DCX_TMP!\mdns.txt" for /f "usebackq skip=1 tokens=1" %%a in ("!DCX_TMP!\mdns.txt") do set /a _wqseen+=1
+:: The DCX QR codes adb lists, as the hub's reader kept them (R <name> <ip:port>). The name is a
+:: DNS-SD instance name, so it is compared without case. An earlier code of this window is noted:
+:: the phone may still be waiting on it.
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do if "%%a"=="R" (
+    if /i "%%b"=="!_wqname!" call :_wq_addr "%%c"
+    if defined _wqh_%%b if /i not "%%b"=="!_wqname!" set "_wqold=%%b" & set "_wqoldip=%%c"
+)
+if !_wqipn! GTR 0 goto wadb_qr_pair
+
+:wadb_qr_poll_win
+call :_wq_browse _adb-tls-pairing._tcp "!_wqname!"
+if !_wqipn! GTR 0 goto wadb_qr_pair
+if defined _wqold goto wadb_qr_oldcode
+if !_wqn! GEQ !_wq_max! goto wadb_qr_timeout
+goto wadb_qr_wait
+
+:wadb_qr_oldcode
+:: The phone still waits on an earlier code of this window (R was pressed, or the screen was
+:: redrawn, after the scan): that code's password is known, so pair with it.
+echo.
+echo  The phone still waits on an earlier code of this window ^(!_wqold!^): pairing with that one.
+set "_wqname=!_wqold!"
+for /f "delims=" %%k in ("!_wqold!") do set "_wqpass=!_wqh_%%k!"
+set "_wqipn=0"
+call :_wq_addr "!_wqoldip!"
+goto wadb_qr_pair
+
+:wadb_qr_ip
+:: The phone's own IP: DCX then asks the phone itself, by unicast, which needs no multicast on the
+:: network and crosses a VM's NAT.
+echo.
+echo  The phone's IP is on its Wireless debugging screen, under IP address ^& Port ^(before the colon^).
+set "_wqt=" & set /p _wqt="Phone's IP, e.g. 192.168.1.23 (blank = keep looking) >> "
+call :_noin _wqt || goto dcx_noinput
+if defined _wqt set "_wqt=!_wqt: =!"
+if not defined _wqt goto wadb_qr_show
+for /f "tokens=1 delims=:" %%a in ("!_wqt!") do set "_wqt=%%a"
+call :_tw_safechk _wqt || goto wadb_qr_ipbad
+echo !_wqt!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul || goto wadb_qr_ipbad
+set "_wqtyped=!_wqt!"
+echo  Checking whether this PC can reach !_wqt!...
+call :_wq_env
+goto wadb_qr_show
+
+:wadb_qr_ipbad
+echo  [%r%^^!%w%] Expected an IPv4 address like 192.168.1.23.
+timeout /t 2 /nobreak >nul
+goto wadb_qr_show
+
+:wadb_qr_size
+if defined _wqbig (set "_wqbig=") else (set "_wqbig=1")
+goto wadb_qr_show
+
+:wadb_qr_new
+call :_wq_make || goto wadb_qr_nocode
+set "_wqn=0"
+set "_wqseen=-" & set "_wqwin=-" & set "_wqtold=" & set "_wqseen1="
+goto wadb_qr_show
+
+:wadb_qr_pair
+title Wireless ADB : pair with QR code
+echo.
+set "_wqtry=0"
+
+:wadb_qr_pair_next
+:: Every address found for the name is tried in turn; a phone on two networks answers with both.
+set /a _wqtry+=1
+if !_wqtry! GTR !_wqipn! goto wadb_qr_fail
+for /f "delims=" %%k in ("!_wqtry!") do set "_wqip=!_wqip[%%k]!"
+echo  The phone answered at !_wqip! - pairing...
+:: adb exits 1 on any pairing failure since 34.0.5, but its message is a generic protocol fault.
+adb pair !_wqip! !_wqpass! <nul >"!DCX_TMP!\pair.txt" 2>&1
+set "_warc=!errorlevel!"
+type "!DCX_TMP!\pair.txt"
+echo.
+if not "!_warc!"=="0" goto wadb_qr_pair_next
+(findstr /b /c:"Successfully paired" <"!DCX_TMP!\pair.txt") >nul 2>&1 || goto wadb_qr_pair_next
+set "_wqpairip=!_wqip!"
+call :_wq_remember _wqip
+goto _wq_paired
+
+:wadb_qr_fail
+echo  [%r%^^!%w%] Pairing failed. adb does not say why: usually the phone's scan screen had closed, or
+echo      an older code of this screen was scanned. Q on the Wireless ADB screen tries a new code.
+goto _wq_end_fail
+
+:wadb_qr_timeout
+title Wireless ADB : pair with QR code
+set /a _wqtot=_wq_max*4
+echo.
+echo  [%y%WARN%w%] The phone did not show up in !_wqtot! s. In their last look, adb's search saw !_wqseen!
+echo      service(s) and DCX's own query saw !_wqwin! pairing service(s):
+if not defined _wqnoadb if exist "!DCX_TMP!\mdns_ok.txt" for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do (
+    if "%%a"=="C" echo      %%b - Wireless debugging on, connect port %%c
+    if "%%a"=="P" echo      %%b - a pairing dialog at %%c
+    if "%%a"=="R" echo      %%b - a DCX QR code at %%c
+    if "%%a"=="A" echo      %%b - adb tcpip at %%c
+    if "%%a"=="Q" echo      another program's QR pairing
+)
+if exist "!DCX_TMP!\qr_found.txt" type "!DCX_TMP!\qr_found.txt"
+call :_wq_heardsay
+if defined _wqnoadb echo      ^(adb's own search is not available on this PC; only DCX's query was used.^)
+call :_wq_envsay late
+echo      Looking at Windows Firewall...
+call :_wq_fwcheck
+if "!_wqfw!"=="block" echo      Windows Firewall: a rule BLOCKS this adb.exe, so adb's own search cannot hear the phone;
+if "!_wqfw!"=="block" echo      remove that rule in wf.msc - Inbound Rules. DCX's own query needs no rule.
+if "!_wqfw!"=="none" echo      Windows Firewall: no rule lets this adb.exe in. Only adb's own search needs one; DCX's
+if "!_wqfw!"=="none" echo      own query does not ^(Windows lets the phone's direct answer in^).
+if "!_wqfw!"=="allow" echo      Windows Firewall lets this adb.exe in ^(for adb's own search; DCX's own query needs no
+if "!_wqfw!"=="allow" echo      rule^). A VPN's own blocking does not show in these rules.
+if "!_wqfw!"=="unread" echo      Windows Firewall: its rules could not be read here. Only adb's own search needs a rule;
+if "!_wqfw!"=="unread" echo      DCX's own query does not.
+if "!_wqfw!"=="off" echo      Windows Firewall: off, so it is not what stops the search.
+if not defined _wqfw echo      Windows Firewall: the rules could not be read.
+if defined _wqfw if not "!_wqfw!"=="off" echo      adb.exe checked: !DCX_ADB!
+echo      The code only starts the pairing: the phone then announces itself, and this PC must hear it.
+echo      Multicast often does not get through ^(Wi-Fi power saving, a VM, a VPN, a guest Wi-Fi^), so
+echo      press I on the QR screen and type the IP from the phone's Wireless debugging screen: DCX
+echo      then asks the phone itself and checks that this PC can reach it. If it cannot ^(a VPN,
+echo      client isolation, another network^), no pairing works until that is fixed, code pairing too.
+echo      R restarts the search ^(adb kill-server: every Wi-Fi connection drops and must be made again^)
+echo      and shows a new code.
+set "_wqc=" & set /p _wqc="R = restart the search and try again, anything else = back >> "
+call :_noin _wqc || goto dcx_noinput
+if /i not "!_wqc!"=="R" goto _wq_back
+adb kill-server <nul >nul 2>&1
+set "_wqkeep=!_wqtyped!"
+goto wadb_qr
+
+:wadb_qr_nocode
+echo  [%r%^^!%w%] The QR code could not be made ^(PowerShell draws it^). The first lines it said:
+:: On a line that holds a !var!, delayed expansion eats a quoted ^ as well, so findstr "^" would get an
+:: empty search string ("No search strings"); "." lists the non-empty lines instead.
+if exist "!DCX_TMP!\qr_err.txt" findstr /n /r "." <"!DCX_TMP!\qr_err.txt" | findstr /b "1: 2: 3:"
+echo      Pair with the code instead: P on the Wireless ADB screen.
+goto _wq_end_fail
+
+:_wq_make
+:: Draws a fresh code: writes the PowerShell out once per window, runs it, reads the name and the
+:: password back from qr_meta.txt. errorlevel 1 when nothing usable came back.
+set "_wqd=!DCX_TMP!"
+if not exist "!_wqd!\qrpair.ps1" call :_wq_extract
+if not exist "!_wqd!\qrpair.ps1" exit /b 1
+del "!_wqd!\qr_half.txt" "!_wqd!\qr_big.txt" "!_wqd!\qr_meta.txt" "!_wqd!\qr_env.txt" >nul 2>&1
+set "DCX_QR_DIR=!_wqd!"
+:: The same run writes the network notes (qr_env.txt), for the IP typed with I as well.
+set "DCX_QR_HOST=!_wqtyped!"
+:: PowerShell starting at code page 65001 switches a classic console to a raster font: start it at 437.
+chcp 437 >nul <nul
+powershell -NoProfile -ExecutionPolicy Bypass -File "!_wqd!\qrpair.ps1" <nul >"!_wqd!\qr_err.txt" 2>&1
+:: PowerShell resets the console code page on exit: restore it here.
+chcp 65001 >nul
+set "DCX_QR_DIR="
+set "DCX_QR_HOST="
+if not exist "!_wqd!\qr_meta.txt" exit /b 1
+if not exist "!_wqd!\qr_half.txt" exit /b 1
+set "_wqname=" & set "_wqpass="
+for /f "usebackq delims=" %%L in ("!_wqd!\qr_meta.txt") do (
+    if not defined _wqname (set "_wqname=%%L") else if not defined _wqpass set "_wqpass=%%L"
+)
+if not defined _wqname exit /b 1
+if not defined _wqpass exit /b 1
+:: Our own values, but they went through a file: letters, digits and - only, or they go nowhere.
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-" %%c in ("!_wqname!") do exit /b 1
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789" %%c in ("!_wqpass!") do exit /b 1
+:: Every code of this window is remembered: the phone may still wait on an earlier one.
+set "_wqh_!_wqname!=!_wqpass!"
+exit /b 0
+
+:_wq_extract
+:: Copies this file's ::QR~ lines, prefix removed, to qrpair.ps1. Each line is read with delayed
+:: expansion off and written late, so the script's !, %, ^, & and ( reach the file untouched; the
+:: script holds no double quote, which is what keeps that safe. The child findstr names the path
+:: variable, so DCX's own path is not re-parsed.
+type nul >"!_wqd!\qrpair.ps1"
+for /f "delims=" %%L in ('^(findstr /b /c:"::QR~" ^<"%%DCX_SELF%%"^) 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wql=%%L"
+    setlocal EnableDelayedExpansion
+    >>"!_wqd!\qrpair.ps1" echo(!_wql:~5!
+    endlocal
+    endlocal
+)
+:: An empty result means a copy of DCX-neo.bat without those lines: say so where the error excerpt looks.
+for %%z in ("!_wqd!\qrpair.ps1") do if %%~zz EQU 0 (
+    del "!_wqd!\qrpair.ps1" >nul 2>&1
+    >"!_wqd!\qr_err.txt" echo The encoder lines, ::QR~ at the end of DCX-neo.bat, are missing from this copy.
+)
+exit /b
+
+:_wq_addr
+:: Arg 1 = ip:port for the phone from either search, kept once, in order of arrival.
+for /l %%i in (1,1,!_wqipn!) do if "!_wqip[%%i]!"=="%~1" exit /b
+set /a _wqipn+=1
+set "_wqip[!_wqipn!]=%~1"
+exit /b
+
+:_wq_browse
+:: Arg 1 = the service type, arg 2 = the instance name wanted (may be empty). DCX's own search: the
+:: ::QR~ script in browse mode sends one mDNS query from an ordinary port on every IPv4 interface and
+:: takes the unicast answers. qr_found.txt holds name<TAB>ip:port per address, names and addresses
+:: already limited to plain characters by the script; _wqwin counts its lines, and the wanted name's
+:: addresses go to _wqip[1.._wqipn] (the caller resets _wqipn).
+set "_wqwin=0"
+set "_wqwant=%~2"
+if not defined _wqd set "_wqd=!DCX_TMP!"
+if not exist "!_wqd!\qrpair.ps1" call :_wq_extract
+if not exist "!_wqd!\qrpair.ps1" exit /b
+:: Both answer files go first: a run that ends early must not leave the last run's for the screens.
+del "!_wqd!\qr_found.txt" "!_wqd!\qr_heard.txt" >nul 2>&1
+set "DCX_QR_DIR=!_wqd!"
+set "DCX_QR_BROWSE=1"
+set "DCX_QR_SVC=%~1"
+set "DCX_QR_WANT=%~2"
+call :_wq_targets
+set "DCX_QR_DIRECT=!_wqdirect!"
+set "DCX_QR_SWEEP="
+if defined _wqsweep set "DCX_QR_SWEEP=1"
+chcp 437 >nul <nul
+powershell -NoProfile -ExecutionPolicy Bypass -File "!_wqd!\qrpair.ps1" <nul >"!_wqd!\qr_browse_err.txt" 2>&1
+chcp 65001 >nul
+set "DCX_QR_DIR="
+set "DCX_QR_BROWSE="
+set "DCX_QR_SVC="
+set "DCX_QR_WANT="
+set "DCX_QR_DIRECT="
+set "DCX_QR_SWEEP="
+if not exist "!_wqd!\qr_found.txt" exit /b
+for /f "usebackq tokens=1,2" %%a in ("!_wqd!\qr_found.txt") do (
+    set /a _wqwin+=1
+    if defined _wqwant if /i "%%a"=="!_wqwant!" call :_wq_addr "%%b"
+    if not defined _wqseen1 set "_wqseen1=%%a at %%b"
+    if defined _wqh_%%a if /i not "%%a"=="!_wqwant!" set "_wqold=%%a" & set "_wqoldip=%%b"
+)
+exit /b
+
+:_wq_ports
+:: After pairing, when no search named the phone's connect port: the ::QR~ script in ports mode looks
+:: for it on the address just paired at (_wqpairip), the pairing port skipped, and writes the port
+:: where adbd answers to qr_ports.txt. Fills _wqip[1.._wqipn] with ip:port. DCX_QR_NOPORTS=1 turns the
+:: look off.
+set "_wqipn=0"
+if defined DCX_QR_NOPORTS exit /b
+if not defined _wqpairip exit /b
+set "_wqph=" & set "_wqpp="
+for /f "tokens=1,2 delims=:" %%a in ("!_wqpairip!") do set "_wqph=%%a" & set "_wqpp=%%b"
+if not defined _wqd set "_wqd=!DCX_TMP!"
+if not exist "!_wqd!\qrpair.ps1" call :_wq_extract
+if not exist "!_wqd!\qrpair.ps1" exit /b
+echo  No answer. Looking for the port on !_wqph! itself ^(up to 20 s^)...
+del "!_wqd!\qr_ports.txt" >nul 2>&1
+set "DCX_QR_DIR=!_wqd!"
+set "DCX_QR_PORTS=1"
+set "DCX_QR_HOST=!_wqph!"
+set "DCX_QR_SKIP=!_wqpp!"
+chcp 437 >nul <nul
+powershell -NoProfile -ExecutionPolicy Bypass -File "!_wqd!\qrpair.ps1" <nul >"!_wqd!\qr_ports_err.txt" 2>&1
+chcp 65001 >nul
+set "DCX_QR_DIR="
+set "DCX_QR_PORTS="
+set "DCX_QR_HOST="
+set "DCX_QR_SKIP="
+if exist "!_wqd!\qr_ports.txt" for /f "usebackq delims=" %%p in ("!_wqd!\qr_ports.txt") do (
+    set "_wqpt=%%p"
+    call :_wq_portok _wqpt && call :_wq_addr "!_wqph!:%%p"
+)
+if not "!_wqipn!"=="0" exit /b
+:: Nothing found: the script's count line (ports tried, open ones) goes on screen, for a photo.
+if exist "!_wqd!\qr_ports_err.txt" for /f "usebackq delims=" %%l in ("!_wqd!\qr_ports_err.txt") do (
+    set "_wqpl=%%l"
+    if "!_wqpl:~0,7!"=="ports: " echo  !_wqpl!
+)
+exit /b
+
+:_wq_portok
+:: Arg 1 = NAME of a variable holding a port. errorlevel 0 for a number 1 to 65535 written without
+:: leading zeros, 1 otherwise.
+set "_wqpv=!%~1!"
+if not defined _wqpv exit /b 1
+if not "!_wqpv:~5!"=="" exit /b 1
+if "!_wqpv:~0,1!"=="0" exit /b 1
+for /f "eol=0 delims=0123456789" %%c in ("!_wqpv!") do exit /b 1
+if !_wqpv! GTR 65535 exit /b 1
+exit /b 0
+
+:_wq_fwcheck
+:: Read-only look at Windows Firewall: _wqfw = off, unread (the rules could not be read), or allow, block or
+:: none for an enabled inbound rule naming this
+:: adb.exe, empty when the rules could not be read. Off: its service is stopped (the rule cmdlets then
+:: fail) or every profile is off. Without a rule Windows may drop the replies to
+:: adb's search (UDP 5353); a Block rule is what a cancelled first-run prompt leaves behind. The path
+:: travels in the environment, not on the command line.
+set "_wqfw="
+if not defined DCX_ADB exit /b
+set "DCX_FW_EXE=!DCX_ADB!"
+chcp 437 >nul <nul
+for /f "delims=" %%r in ('powershell -NoProfile -Command "$s=Get-Service MpsSvc -ErrorAction SilentlyContinue; if (-not $s -or $s.Status -ne 'Running') { 'off'; exit }; try { $pr=@(Get-NetFirewallProfile -PolicyStore ActiveStore -ErrorAction Stop); if ($pr.Count -gt 0 -and -not ($pr | Where-Object { $_.Enabled -eq 'True' })) { 'off'; exit }; $p=$env:DCX_FW_EXE; $f=@(Get-NetFirewallApplicationFilter -ErrorAction Stop | Where-Object { $_.Program -and ([Environment]::ExpandEnvironmentVariables($_.Program) -ieq $p) }); if ($f.Count -eq 0) { 'none'; exit }; $r=@($f | Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Direction -eq 'Inbound' -and $_.Enabled -eq 'True' }) } catch { 'unread'; exit }; if ($r.Count -eq 0) { 'none' } elseif ($r | Where-Object { $_.Action -eq 'Block' }) { 'block' } else { 'allow' }" 2^>nul') do set "_wqfw=%%r"
+chcp 65001 >nul <nul
+set "DCX_FW_EXE="
+exit /b
+
+:_wq_targets
+:: _wqdirect = the addresses DCX asks directly, besides the multicast question: the IP typed on the
+:: QR screen, the address just paired with (the connect step), and the phones that paired or connected
+:: before (wifi_ips.txt). The script keeps only plain IPv4 addresses from it.
+set "_wqdirect=!_wqtyped!"
+if defined _wqpairip for /f "tokens=1 delims=:" %%a in ("!_wqpairip!") do set "_wqdirect=!_wqdirect! %%a"
+if exist "!PROFDIR!\wifi_ips.txt" for /f "usebackq delims=" %%a in ("!PROFDIR!\wifi_ips.txt") do set "_wqdirect=!_wqdirect! %%a"
+exit /b
+
+:_wq_remember
+:: Arg 1 = NAME of a variable holding an ip or ip:port that paired or connected: its address goes first
+:: in wifi_ips.txt, five kept, so a later QR pairing asks that phone directly.
+set "_wqr=!%~1!"
+if not defined _wqr exit /b
+for /f "tokens=1 delims=:" %%a in ("!_wqr!") do set "_wqr=%%a"
+call :_tw_safechk _wqr || exit /b
+echo !_wqr!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*$" >nul || exit /b
+if not exist "!PROFDIR!\" md "!PROFDIR!" >nul 2>&1
+set "_wqrf=!PROFDIR!\wifi_ips.txt"
+>"!_wqrf!.tmp" echo(!_wqr!
+set "_wqrn=1"
+if exist "!_wqrf!" for /f "usebackq delims=" %%a in ("!_wqrf!") do (
+    if !_wqrn! LSS 5 if not "%%a"=="!_wqr!" (
+        >>"!_wqrf!.tmp" echo(%%a
+        set /a _wqrn+=1
+    )
+)
+move /y "!_wqrf!.tmp" "!_wqrf!" >nul 2>&1
+exit /b
+
+:_wq_heardsay
+:: The timeout screen's line per address that DCX asked directly or that answered: which services it
+:: announced (qr_heard.txt), or that it was silent.
+for /f "tokens=1 delims==" %%v in ('set _wqhd_ 2^>nul') do set "%%v="
+if exist "!DCX_TMP!\qr_heard.txt" for /f "usebackq tokens=1,2" %%a in ("!DCX_TMP!\qr_heard.txt") do (
+    set "_wqhd_%%a=%%b"
+    if "%%b"=="connect" echo      %%a answers and has Wireless debugging on, but no pairing screen is open.
+    if "%%b"=="other" echo      %%a answers, but announces no adb service.
+)
+call :_wq_targets
+for %%a in (!_wqdirect!) do if not defined _wqhd_%%a echo      %%a did not answer ^(asked directly^).
+exit /b
+
+:_wq_env
+:: The network notes again (the ::QR~ script in env mode), now with the IP typed with I: whether it is on
+:: this PC's network, which adapter Windows sends it through, and two pings. Ends in qr_env.txt.
+if not defined _wqd set "_wqd=!DCX_TMP!"
+if not exist "!_wqd!\qrpair.ps1" call :_wq_extract
+if not exist "!_wqd!\qrpair.ps1" exit /b
+set "DCX_QR_DIR=!_wqd!"
+set "DCX_QR_ENV=1"
+set "DCX_QR_HOST=!_wqtyped!"
+chcp 437 >nul <nul
+powershell -NoProfile -ExecutionPolicy Bypass -File "!_wqd!\qrpair.ps1" <nul >"!_wqd!\qr_env_err.txt" 2>&1
+chcp 65001 >nul
+set "DCX_QR_DIR="
+set "DCX_QR_ENV="
+set "DCX_QR_HOST="
+exit /b
+
+:_wq_envsay
+:: Arg 1 = show (the QR screen) or late (the timeout screen): says what qr_env.txt noted - a home network
+:: Windows sends into a VPN, a virtual machine, the typed IP's checks, and a VPN that is up. A kill switch
+:: blocks without changing routes, so that note is only an if, and left out once the typed IP answered ping
+:: or a blocked send was said. The script kept its fields to plain characters.
+if not exist "!DCX_TMP!\qr_env.txt" exit /b
+set "_wqei= " & set "_wqek=then press I again"
+if "%~1"=="late" set "_wqei=     " & set "_wqek=then press R and I"
+set "_wqev=" & set "_wqel=" & set "_wqep=" & set "_wqeb="
+for /f "usebackq tokens=1-4 delims=~" %%a in ("!DCX_TMP!\qr_env.txt") do (
+    if "%%a"=="vm" echo !_wqei!%y%This Windows runs in a virtual machine ^(%%b^). A VM's usual NAT keeps the phone's%w%
+    if "%%a"=="vm" if not defined _wqtyped echo !_wqei!%y%announcement out: press I and type the phone's IP, or bridge the VM's network.%w%
+    if "%%a"=="vm" if defined _wqtyped echo !_wqei!%y%announcement out; DCX asks the typed IP across it. Else bridge the VM's network.%w%
+    if "%%a"=="vpn" if not defined _wqev set "_wqev=%%b"
+    if "%%a"=="lan" set "_wqel=1"
+    if "%%a"=="lan" echo !_wqei!%r%Traffic for %%b goes into %%c ^(a VPN^), so the phone is%w%
+    if "%%a"=="lan" echo !_wqei!%r%unreachable while it is connected. Disconnect it or exclude %%b, then press R.%w%
+    if "%%a"=="bad" echo !_wqei!%y%%%b is not a valid IP address - check it on the phone.%w%
+    if "%%a"=="net" if "%%c"=="none" echo !_wqei!%y%This PC is not connected to any network.%w%
+    if "%%a"=="net" if "%%c"=="off" echo !_wqei!%y%%%b is not on this PC's network: another Wi-Fi, a guest one, or a mistyped IP?%w%
+    if "%%a"=="net" if "%%c"=="off" echo !_wqei!%y%This PC is on: %%d%w%
+    if "%%a"=="route" echo !_wqei!%r%Traffic for %%b goes into %%c ^(a VPN^), not to this network:%w%
+    if "%%a"=="route" echo !_wqei!%r%disconnect it, !_wqek!.%w%
+    if "%%a"=="ping" if "%%c"=="ok" set "_wqep=1"
+    if "%%a"=="ping" if "%%c"=="ok" echo !_wqei!%%b answers ping, so this PC can reach it.
+    if "%%a"=="ping" if "%%c"=="timeout" echo !_wqei!%%b does not answer ping - some phones and networks drop it.
+    if "%%a"=="ping" if "%%c"=="unreach" echo !_wqei!%y%No device answers at %%b - check the IP and that the phone is on this Wi-Fi,%w%
+    if "%%a"=="ping" if "%%c"=="unreach" echo !_wqei!%y%and that the Wi-Fi does not keep devices apart ^(a guest network, client isolation^).%w%
+    if "%%a"=="ping" if "%%c"=="other" echo !_wqei!The ping to %%b came back %%d.
+    if "%%a"=="ping" if "%%c"=="blocked" set "_wqeb=1"
+    if "%%a"=="ping" if "%%c"=="blocked" echo !_wqei!%r%Windows could not send to %%b ^(%%d^): something on this PC blocks it%w%
+    if "%%a"=="ping" if "%%c"=="blocked" if defined _wqev echo !_wqei!%r%- likely the VPN's kill switch ^(AmneziaVPN: Settings - Connection - KillSwitch^).%w%
+    if "%%a"=="ping" if "%%c"=="blocked" if not defined _wqev echo !_wqei!%r%- a firewall or security program, or a network that is down.%w%
+)
+if defined _wqep if "%~1"=="late" echo !_wqei!It answers ping: open Pair device with QR code on the phone, press R, scan the new code.
+if defined _wqel exit /b
+if defined _wqep exit /b
+if defined _wqeb exit /b
+if not defined _wqev exit /b
+if "%~1"=="show" echo  VPN on ^(!_wqev:~0,15!^). Phone not showing up? Disconnect the VPN: its kill switch may block it.
+if "%~1"=="show" exit /b
+echo      A VPN is connected ^(!_wqev:~0,15!^). If its kill switch is on, it cuts this PC off from the
+echo      phone without showing anywhere - AmneziaVPN's KillSwitch is on by default ^(Settings -
+echo      Connection^). Disconnect the VPN, then press R.
+exit /b
+
+:_wq_back
+:: Q on the QR screen, Ctrl+C, or back from its timeout screen: the hub, looked at afresh.
+goto _wh_after
+
+:_wq_end_fail
+:: A QR screen that ends without a pairing stays until a key, for a photo, then the hub.
+echo.
+echo  Press any key to go back to the Wireless ADB screen.
+pause >nul
+set "_wvtag=X" & set "_wvmsg=Not paired by QR code - Q tries again with a new code, P pairs by code."
+goto _wh_after
+
+:_wq_paired
+:: adb pair succeeded. Its answer names the phone: Successfully paired to <ip:port> [guid=adb-<serial>-
+:: <id>], read with set /p as _wh_pair_go reads it (a for /f would expand a ! in it). adb connects a
+:: paired phone by itself once its own search sees the phone's connect port; where that search is
+:: blind (a VPN adapter, a VM, multicast lost), DCX asks the phone for that port by its name, then looks
+:: for it on the address just paired at, and last asks for just the port. Connecting needs no code.
+set "_waguid=" & set "_wax=" & set "_waconn="
+(findstr /b /c:"Successfully paired" <"!DCX_TMP!\pair.txt") >"!DCX_TMP!\pair1.txt" 2>nul
+set /p _wax=<"!DCX_TMP!\pair1.txt"
+if defined _wax set "_wax=!_wax:*[=!"
+if defined _wax if "!_wax:~-1!"=="]" set "_wax=!_wax:~0,-1!"
+call :_wa_guid
+set "_wpN=The phone"
+if defined _waguid if "!_waguid:~0,4!"=="adb-" if not "!_waguid:~4,-7!"=="" set "_wpN=!_waguid:~4,-7!"
+set "_wpN=!_wpN:~0,20!"
+if defined _waguid set "_wtl_!_waguid!="
+echo  [%g%+%w%] Paired: this PC is trusted now.
+if not defined _waguid goto _wq_noguid
+echo  Waiting a moment for adb to connect to it...
+set "_waw=0"
+
+:_wq_pwait
+call :_wa_isconn _waguid
+if defined _waconn goto _wq_conn
+set /a _waw+=1
+if !_waw! GEQ 6 goto _wq_noconn
+timeout /t 1 /nobreak >nul
+goto _wq_pwait
+
+:_wq_conn
+:: adb connected it by itself.
+set "ANDROID_SERIAL=!_waconn!"
+call :_wa_save _waguid _waconn
+set "_wvtag=K" & set "_wvmsg=Paired and connected !_wpN! - it is in use now, marked *."
+goto _wh_after
+
+:_wq_noconn
+echo  adb has not connected by itself; asking the phone for its connect port...
+set "_wqipn=0" & set "_wqstep=ask"
+call :_wq_browse _adb-tls-connect._tcp "!_waguid!"
+set "_wqtry=0"
+
+:_wq_own_next
+set /a _wqtry+=1
+if !_wqtry! GTR !_wqipn! goto _wq_own_none
+for /f "delims=" %%k in ("!_wqtry!") do set "_wqip=!_wqip[%%k]!"
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr=!_wqip!"
+call :_wh_connect
+if not defined _wcok goto _wq_own_next
+
+:_wq_conn_own
+call :_wq_remember _wcaddr
+echo  [%g%OK%w%] Connected to !_wcaddr!
+set "ANDROID_SERIAL=!_wcser!"
+call :_wa_save _waguid _wcser
+set "_wvtag=K" & set "_wvmsg=Paired and connected !_wpN! - it is in use now, marked *."
+goto _wh_after
+
+:_wq_own_none
+if "!_wqstep!"=="look" goto _wq_noconn2
+set "_wqstep=look"
+call :_wq_ports
+set "_wqtry=0"
+goto _wq_own_next
+
+:_wq_noconn2
+:: Nothing found: the port is on the phone's main Wireless debugging screen, after the IP just paired.
+if not defined _wqpairip goto _wq_noconn3
+for /f "tokens=1 delims=:" %%a in ("!_wqpairip!") do set "_wqph=%%a"
+echo  Not connected yet. Connecting needs no code, only the port: the number after the colon under
+echo  IP address ^& Port on the phone's MAIN Wireless debugging screen ^(not the pairing one^).
+set "_wqpt=" & set /p _wqpt="Port after !_wqph!: (blank = skip) >> "
+call :_noin _wqpt || goto dcx_noinput
+if defined _wqpt set "_wqpt=!_wqpt: =!"
+if not defined _wqpt goto _wq_noconn3
+call :_tw_safechk _wqpt || goto _wq_portbad
+call :_wq_portok _wqpt || goto _wq_portbad
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr=!_wqph!:!_wqpt!"
+call :_wh_connect
+type "!DCX_TMP!\connect.txt"
+if defined _wcok goto _wq_conn_own
+goto _wq_noconn3
+
+:_wq_portbad
+echo  [%r%^^!%w%] Expected the number after the colon, like 41235.
+goto _wq_noconn2
+
+:_wq_noconn3
+echo  Not connected. The port changes each time Wireless debugging is switched on. On the Wireless
+echo  ADB screen: the phone's number once its row says paired, or the main screen's ip:port.
+goto _wq_paired_end
+
+:_wq_noguid
+echo  adb did not name the phone. Its row says paired once it shows up: type its number, or the
+echo  ip:port from its MAIN Wireless debugging screen ^(not the pairing one^).
+
+:_wq_paired_end
+:: Paired but not connected: the lines above stay until a key, for a photo, then the hub.
+echo.
+echo  Press any key to go back to the Wireless ADB screen.
+pause >nul
+set "_wvtag=P" & set "_wvmsg=Paired. !_wpN! did not connect yet - type its number once its row says paired."
+goto _wh_after
+:: ===================================================================
+:: Wireless ADB - one screen for every phone on USB and on this Wi-Fi
+:: Each row is one phone and its state, read fresh from adb: connected, USB, paired (adb's pairing
+:: list holds it, or DCX connected it before), NEW (never paired here), with its pairing dialog open
+:: or not. A row's number does that phone's next step - use it, connect it, or pair it - so pairing,
+:: connecting and disconnecting share one screen. Android 10 and older: T, over the USB cable.
 :: ===================================================================
 :wirelessadb
+title Wireless ADB
+:: A visit starts with no status line, and may connect one paired phone by itself (_wh_auto).
+for %%v in (_wvmsg _wvtag _wvfail _wvbk _wvmd _wvmdl _wvcount _wvfromdef) do set "%%v="
+set "_wvauto=1"
+cls
+call :logo
+echo                            %b%[%w% Wireless ADB %b%]%w%
+echo.
+echo  Looking for phones on USB and on this Wi-Fi...
+call :_wh_scan 4
+call :_wh_auto
+goto _wh_draw
+
+:_wh_draw
+:: Draws the hub from the last scan; nothing here asks adb.
 cls
 title Wireless ADB
 call :logo
 echo                            %b%[%w% Wireless ADB %b%]%w%
+call :_wh_inuse
 echo.
-echo  Run DCX over Wi-Fi - no cable needed. PC and phone must be on the
-echo  same network.
-echo.
-echo  Currently attached (USB and Wi-Fi entries both show here):
-for /f "skip=1 delims=" %%i in ('adb devices ^<nul 2^>nul') do echo     %%i
-echo.
-echo                 %g%[%w%1%g%]%w% Pair with code       (Android 11+, once per PC)
-echo                 %g%[%w%2%g%]%w% Connect to IP[:port]
-echo                 %g%[%w%3%g%]%w% Enable over USB      (adb tcpip 5555 + auto-IP)
-echo                 %g%[%w%4%g%]%w% Disconnect all Wi-Fi connections
-echo                 %g%[%w%5%g%]%w% Switch device back to USB mode
-echo                 %g%[%w%6%g%]%w% Help - where the ports and code live
-echo                 %g%[%w%7%g%]%w% Select target device  (when more than one is attached)
-echo                 %g%[%w%8%g%]%w% Back
-set "wa=" & set /p wa="Choose An Option >> "
-call :_noin wa || goto dcx_noinput
-if "!wa!"=="1" goto wadb_pair
-if "!wa!"=="2" goto wadb_connect
-if "!wa!"=="3" goto wadb_tcpip
-if "!wa!"=="4" goto wadb_disconnect
-if "!wa!"=="5" goto wadb_usb
-if "!wa!"=="6" goto wadb_help
-if "!wa!"=="7" (
-    call :pick_device
-    goto wirelessadb
-)
-if "!wa!"=="8" goto wadb_back
-goto wirelessadb
+if "!_whn!"=="0" goto _wh_draw_none
+echo          Phone                Status       Address                Number does
+for /l %%i in (1,1,!_whn!) do call :_wh_line %%i
+call :_wh_info
+goto _wh_draw_keys
 
-:wadb_back
-rem  The attached-device list may have changed in this menu, so re-resolve the target.
-call :pick_device
-:: Always re-probe: the target may be a different phone now, and SDK must be that phone's.
+:_wh_draw_none
+echo      No phone found yet, on USB or on this network.
+echo      Android 11+: Developer options - Wireless debugging ON, on this PC's Wi-Fi, not a guest one.
+echo      New to this PC? Press P here, then tap Pair device with pairing code on the phone.
+echo      Or press Q: DCX shows a QR code for the phone's Pair device with QR code.
+echo      Android 10 or older: plug in USB once, allow debugging, then press T for adb tcpip 5555.
+if defined _wvmdl echo      adb's network search says: !_wvmdl!
+call :_wh_info
+
+:_wh_draw_keys
+echo.
+echo   %g%[%w%P%g%]%w% Pair by code   %g%[%w%Q%g%]%w% Pair by QR code   %g%[%w%R%g%]%w% Look again   %g%[%w%H%g%]%w% Help   %g%[%w%B%g%]%w% Back   2 = row 2's step
+echo   %g%[%w%D%g%]%w% Disconnect all Wi-Fi     %g%[%w%T%g%]%w% Cable to Wi-Fi ^(adb tcpip 5555^)   %g%[%w%U%g%]%w% Back to cable ^(adb usb^)
+echo   D2 = disconnect only row 2   T2 = only row 2 to Wi-Fi              U2 = only row 2 back to cable
+echo   Pair: 482913 = the 6-digit code on the phone's dialog ^(not a port^)   4 482913 = pair row 4
+echo   Address: 192.168.1.5:37000 connects ^(no port = 5555^)   the dialog's ip:port 482913 pairs there
+echo.
+call :_wh_status
+call :_wh_def
+if defined _wvcount goto _wh_count
+
+:_wh_ask
+:: The one prompt framed by the logo animation; sub-prompts and waits are not.
+set "_wvfromdef="
+if defined _AN call :_anim_go
+set "wa=" & set /p wa=" Number, letter or address (Enter = !_wvdeft!) >> "
+if defined _AN call :_anim_stop
+call :_noin wa || goto dcx_noinput
+if not defined wa goto _wh_enter
+set "_wvfail="
+set "wa=!wa:"=!"
+set "_wi1=!wa: =!"
+if not defined _wi1 goto _wh_draw
+if /i not "!wa!"=="B" set "_wvbk="
+if not "!wa:~40!"=="" goto _wh_nu
+call :_tw_safechk wa || goto _wh_nu
+for /f "eol=0 delims=0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.: " %%c in ("!wa!") do goto _wh_nu
+set "_wi1=" & set "_wi2=" & set "_wi3=" & set "_wicode=" & set "_wirow="
+for /f "tokens=1-3" %%a in ("!wa!") do set "_wi1=%%a" & set "_wi2=%%b" & set "_wi3=%%c"
+if defined _wi3 goto _wh_nu
+:: A row number, alone or with the 6-digit code. Rows are one digit, codes six, addresses hold
+:: dots and commands start with a letter, so the forms never overlap.
+call :_wh_num _wi1
+if defined _wirow if not defined _wi2 goto _wh_dorow
+if defined _wirow call :_wh_code6 _wi2 && (set "_wicode=!_wi2!" & goto _wh_dorow)
+if defined _wirow goto _wh_nu
+:: A letter, alone or with a row: D2 or D 2.
+if "!_wi1:~1!"=="" goto _wh_letter
+if "!_wi1:~2!"=="" if not defined _wi2 (set "_wi2=!_wi1:~1!" & set "_wi1=!_wi1:~0,1!" & goto _wh_letter)
+:: Six digits alone: the code for the one pairing dialog open.
+if not defined _wi2 call :_wh_code6 _wi1 && goto _wh_code
+:: An address: ip, ip:port, or ip:port and the code. A bare IP means port 5555.
+if "!_wi1:.=!"=="!_wi1!" goto _wh_nu
+set "_wiaddr=!_wi1!"
+if "!_wiaddr::=!"=="!_wiaddr!" if not defined _wi2 set "_wiaddr=!_wiaddr!:5555"
+call :_wh_ipport _wiaddr || goto _wh_nu
+if not defined _wi2 goto _wh_addr
+call :_wh_code6 _wi2 || goto _wh_nu
+set "_wicode=!_wi2!"
+goto _wh_addrpair
+
+:_wh_letter
+if defined _wi2 goto _wh_letrow
+if /i "!_wi1!"=="P" goto _wh_p
+if /i "!_wi1!"=="Q" goto wadb_qr
+if /i "!_wi1!"=="R" goto _wh_r
+if /i "!_wi1!"=="D" goto _wh_dall
+if /i "!_wi1!"=="T" goto _wh_t
+if /i "!_wi1!"=="U" goto _wh_u
+if /i "!_wi1!"=="H" goto wadb_help
+if /i "!_wi1!"=="B" goto _wh_back
+goto _wh_nu
+
+:_wh_letrow
+call :_wh_num _wi2
+if not defined _wirow goto _wh_nu
+if /i "!_wi1!"=="D" goto _wh_dn
+if /i "!_wi1!"=="T" goto _wh_t
+if /i "!_wi1!"=="U" goto _wh_u
+goto _wh_nu
+
+:_wh_nu
+set "_wvtag=X" & set "_wvmsg=Not understood. Type a row number, a letter, an ip[:port], or a row and the code."
+goto _wh_draw
+
+:_wh_enter
+:: Enter runs the default the prompt printed.
+set "_wvfromdef=1"
+if "!_wvdef!"=="B" goto _wh_back
+if "!_wvdef!"=="R" goto _wh_r
+set "_wirow=!_wvdef!" & set "_wicode="
+goto _wh_dorow
+
+:_wh_dorow
+:: A row's number does what its row says.
+for /f %%i in ("!_wirow!") do set "_wik=!_whr[%%i]!"
+call :_wh_load !_wik!
+for /f %%k in ("!_wik!") do set "_wiact=!_whac[%%k]!"
+if defined _wicode goto _wh_rowcode
+if "!_wiact!"=="USE" goto _wh_use
+if "!_wiact!"=="CONN" goto _wh_conn
+if "!_wiact!"=="CONNC" goto _wh_conn
+if "!_wiact!"=="CONNIP" goto _wh_conn
+if "!_wiact!"=="PAIR" goto _wh_pair
+if "!_wiact!"=="GUIDE" goto _wh_guide
+if "!_wiact!"=="GUIDE2" goto _wh_guide
+if "!_wiact!"=="RECON" goto _wh_recon
+if "!_wiact!"=="AUTH" goto _wh_auth
+if "!_wiact!"=="LOOK" goto _wh_r
+goto _wh_none
+
+:_wh_rowcode
+:: A row and the code: pair it at its open dialog, or at one that shows up within 3 s.
+if "!_wpT!"=="device" (set "_wvtag=X" & set "_wvmsg=!_wpN! is connected already - its number uses it." & goto _wh_draw)
+if defined _wpP goto _wh_pair_go
+if not defined _wpG (set "_wvtag=X" & set "_wvmsg=Row !_wirow! has no pairing dialog - type the row of the phone that shows the code." & goto _wh_after)
+echo  Looking for the pairing dialog of !_wpN!...
+call :_wh_pwatch 3
+if not defined _wgP (echo. & set "_wvtag=X" & set "_wvmsg=No pairing dialog from !_wpN! yet - open it, then type its number and the code." & goto _wh_draw)
+echo  found it at !_wgP!.
+set "_wpP=!_wgP!"
+goto _wh_pair_go
+
+:_wh_use
+:: A connected or USB row: that phone is the one DCX uses from now on. A serial holding a space
+:: cannot be one (DCX passes it to adb -s unquoted): such a phone is connected by its ip:port.
+if not defined _wpD (set "ANDROID_SERIAL=!_wpS!" & goto _wh_todcx)
+if defined _wpS2 if "!_wpS2: =!"=="!_wpS2!" (set "ANDROID_SERIAL=!_wpS2!" & goto _wh_todcx)
+if not defined _wpC (set "_wvtag=X" & set "_wvmsg=adb lists !_wpN! under a name DCX cannot use - type its ip:port." & goto _wh_after_fail)
+echo  Connecting to !_wpN! at !_wpC!...
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr=!_wpC!"
+call :_wh_connect
+if not defined _wcok (call :_wh_failmsg & goto _wh_after_fail)
+set "ANDROID_SERIAL=!_wcser!"
+goto _wh_todcx
+
+:_wh_todcx
+:: Back to DCX with the phone in use: detect_device reads its Android version, then the menu.
+set "_wvstart="
 goto detect_device
 
-:wadb_pair
-cls
-title Wireless ADB : pair
-call :logo
-echo  On the phone: Developer options -^> Wireless debugging -^>
-echo  %g%Pair device with pairing code%w%. Keep that dialog OPEN - the
-echo  code and port stop working the moment it closes.
-echo.
-echo  Looking for the pairing dialog on this network...
-call :_wa_scan _adb-tls-pairing._tcp 8
-call :_wa_rows
-if "!_wan!"=="0" echo  None found. Type the ip:port the dialog shows - see Help for why it may not show up.
+:_wh_conn
+:: A paired phone, an adb tcpip one, or a paired one whose pairing dialog is open too: connect.
+:: Refused while that dialog is open goes straight on to its code.
+call :_wh_cset
+if "!_wiact!"=="CONNIP" (set "_wcguid=" & set "_wcaddr=!_wpA!")
+echo  Connecting to !_wpN! - up to 20 s if nothing answers...
+call :_wh_connect
+if defined _wcok goto _wh_conn_ok
+if "!_wcwhy!"=="refused" if defined _wpG if defined _wpK set "_wtl_!_wpG!=1"
+if "!_wcwhy!"=="refused" if defined _wpP goto _wh_conn_code
+call :_wh_failmsg
+goto _wh_after_fail
 
-:wadb_pair_ask
-echo.
-set "WIP=" & set /p WIP="Number, or the dialog's ip:port (R = look again, blank = cancel) >> "
-call :_noin WIP || goto dcx_noinput
-if "!WIP!"=="" goto wirelessadb
-if /i "!WIP!"=="R" goto wadb_pair
-set "_wainst="
-call :_wa_pick
-call :_tw_safechk WIP || goto wadb_pair_bad
-echo !WIP!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*:[0-9][0-9]*$" >nul || goto wadb_pair_bad
-set "WCODE=" & set /p WCODE="6-digit pairing code (blank = cancel) >> "
-call :_noin WCODE || goto dcx_noinput
-if "!WCODE!"=="" goto wirelessadb
-call :_tw_safechk WCODE || goto wadb_pair_bad
-echo !WCODE!| findstr /r "^[0-9][0-9][0-9][0-9][0-9][0-9]$" >nul || goto wadb_pair_bad
-echo.
+:_wh_conn_code
+echo  !_wpN! did not let this PC in - type the code from its open pairing dialog.
+goto _wh_pair_ask
+
+:_wh_conn_ok
+set "ANDROID_SERIAL=!_wcser!"
+call :_wq_remember _wcser
+if defined _wpG call :_wa_save _wpG _wcser
+if defined _wpG set "_wtl_!_wpG!="
+set "_wvtag=K" & set "_wvmsg=Connected !_wpN! - it is in use now, marked *."
+goto _wh_after
+
+:_wh_guide
+:: A NEW phone first gets one connect (a PC it already trusts over USB needs no pairing); refused,
+:: DCX watches for its pairing dialog for up to 60 s and asks for the code. A phone that refused
+:: this PC this session skips the connect.
+if "!_wiact!"=="GUIDE2" goto _wh_guide_watch
+echo  Trying to connect first - a PC it trusts over USB needs no pairing...
+call :_wh_cset
+call :_wh_connect
+if defined _wcok goto _wh_conn_ok
+if not "!_wcwhy!"=="refused" (call :_wh_failmsg & goto _wh_after_fail)
+
+:_wh_guide_watch
+echo  Not let in - on !_wpN!: Wireless debugging - Pair device with pairing code.
+echo  Waiting for its pairing dialog, up to 60 s - a dot every 2 s, Q stops:
+call :_wh_pwatch 60
+if not defined _wgP (echo. & set "_wvtag=X" & set "_wvmsg=No pairing dialog from !_wpN! - open it, then type its number again." & goto _wh_after_fail)
+echo  found it at !_wgP!.
+set "_wpP=!_wgP!"
+goto _wh_pair_ask
+
+:_wh_p
+:: P: the code for the one pairing dialog open; with none open, watch for one on any phone.
+call :_wh_pcount
+if "!_whqp!"=="1" (call :_wh_load !_wik! & goto _wh_pair)
+if not "!_whqp!"=="0" (set "_wvtag=X" & set "_wvmsg=Two pairing dialogs are open - type the row and the code, like 5 482913." & goto _wh_draw)
+call :_wh_clr
+echo  On the new phone: Developer options - Wireless debugging - Pair device with pairing code.
+echo  Waiting for its pairing dialog, up to 60 s - a dot every 2 s, Q stops:
+call :_wh_pwatch 60
+if not defined _wgP (echo. & set "_wvtag=X" & set "_wvmsg=No dialog seen - H says why. Type its ip:port and code, like 192.168.1.5:37000 482913." & goto _wh_after)
+set "_wpG=!_wgI!" & set "_wpP=!_wgP!" & set "_wpN=!_wgI:~0,20!"
+if "!_wgI:~0,4!"=="adb-" if not "!_wgI:~4,-7!"=="" set "_wpN=!_wgI:~4,-7!"
+set "_wpN=!_wpN:~0,20!"
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do if "%%a"=="C" if "%%b"=="!_wpG!" set "_wpC=%%c"
+echo  found it at !_wgP!.
+goto _wh_pair_ask
+
+:_wh_code
+:: Six digits alone: the code of the one pairing dialog open.
+set "_wicode=!_wi1!"
+call :_wh_pcount
+if "!_whqp!"=="1" (call :_wh_load !_wik! & goto _wh_pair_go)
+set "_wicode="
+if "!_whqp!"=="0" (set "_wvtag=X" & set "_wvmsg=No pairing dialog is open here - P waits for one, or type its row and the code." & goto _wh_draw)
+set "_wvtag=X" & set "_wvmsg=Two pairing dialogs are open - type the row and the code, like 5 482913."
+goto _wh_draw
+
+:_wh_addr
+:: A typed ip[:port]: an open pairing dialog's address asks for its code, any other connects.
+call :_wh_clr
+for /l %%k in (1,1,!_whk!) do if "!_whP[%%k]!"=="!_wiaddr!" set "_wpidx=%%k"
+if defined _wpidx (call :_wh_load !_wpidx! & goto _wh_pair)
+set "_wiy=!_wiaddr::=_!"
+if defined _whKi_!_wiy! for /f "delims=" %%x in ("!_wiy!") do call :_wh_load !_whKi_%%x!
+if not defined _wpN set "_wpN=!_wiaddr!"
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr=!_wiaddr!"
+echo  Connecting to !_wiaddr! - up to 20 s if nothing answers...
+call :_wh_connect
+if defined _wcok goto _wh_conn_ok
+if "!_wcwhy!"=="refused" if defined _wpG if defined _wpK set "_wtl_!_wpG!=1"
+call :_wh_failmsg
+goto _wh_after_fail
+
+:_wh_addrpair
+:: A typed ip:port and the code: pair at that address.
+call :_wh_clr
+for /l %%k in (1,1,!_whk!) do if "!_whP[%%k]!"=="!_wiaddr!" set "_wpidx=%%k"
+if defined _wpidx call :_wh_load !_wpidx!
+set "_wpP=!_wiaddr!"
+if not defined _wpN set "_wpN=!_wiaddr!"
+goto _wh_pair_go
+
+:_wh_pair
+:: Pairing: the dialog's ip:port and its 6-digit code, then adb pair. A paired phone is then
+:: connected by adb itself; when that does not come within 6 s, DCX connects it by name.
+if not defined _wpP (set "_wvtag=X" & set "_wvmsg=No pairing dialog is seen for !_wpN! - open it, then R." & goto _wh_draw)
+echo  Pairing with !_wpN! at !_wpP! - keep its dialog open.
+
+:_wh_pair_ask
+set "_wicode=" & set /p _wicode=" 6-digit code (blank = cancel) >> "
+call :_noin _wicode || goto dcx_noinput
+if not defined _wicode goto _wh_draw
+set "_wicode=!_wicode:"=!"
+if defined _wicode set "_wicode=!_wicode: =!"
+call :_wh_code6 _wicode || (set "_wvtag=X" & set "_wvmsg=The code is the 6 digits the pairing dialog shows." & goto _wh_draw)
+
+:_wh_pair_go
+echo  Pairing, then waiting up to 6 s for adb to connect it...
 :: adb exits 1 on any pairing failure since 34.0.5, but its message is a generic protocol fault.
-adb pair !WIP! !WCODE! <nul >"!DCX_TMP!\pair.txt" 2>&1
+adb pair !_wpP! !_wicode! <nul >"!DCX_TMP!\pair.txt" 2>&1
 set "_warc=!errorlevel!"
-type "!DCX_TMP!\pair.txt"
-echo.
-if not "!_warc!"=="0" goto wadb_pair_fail
-findstr /b /c:"Successfully paired" "!DCX_TMP!\pair.txt" >nul 2>&1 || goto wadb_pair_fail
-:: The answer names the phone: Successfully paired to <ip:port> [guid=adb-<serial>-<id>].
-set "_waguid="
-for /f "usebackq tokens=2 delims=[]" %%g in ("!DCX_TMP!\pair.txt") do (
-    set "_wax=%%g"
-    call :_wa_guid
-)
-echo  [%g%+%w%] Paired: this PC is trusted now.
-if not defined _waguid goto wadb_pair_noguid
-:: adb connects a paired phone by itself once it sees the phone's connect entry.
-echo  Waiting a moment for adb to connect to it...
+set "_wicode="
+if not "!_warc!"=="0" goto _wh_pair_fail
+(findstr /b /c:"Successfully paired" <"!DCX_TMP!\pair.txt") >nul 2>&1 || goto _wh_pair_fail
+call :_wq_remember _wpP
+:: The answer names the phone: Successfully paired to <ip:port> [guid=adb-<serial>-<id>]. That line
+:: (adb may print a server notice first) is read by set /p as it is: a for /f would expand a ! in it.
+set "_waguid=" & set "_wax="
+(findstr /b /c:"Successfully paired" <"!DCX_TMP!\pair.txt") >"!DCX_TMP!\pair1.txt" 2>nul
+set /p _wax=<"!DCX_TMP!\pair1.txt"
+if defined _wax set "_wax=!_wax:*[=!"
+if defined _wax if "!_wax:~-1!"=="]" set "_wax=!_wax:~0,-1!"
+call :_wa_guid
+if not defined _waguid set "_waguid=!_wpG!"
+if defined _waguid set "_wtl_!_waguid!="
 set "_waw=0"
 
-:wadb_pair_wait
+:_wh_pair_wait
 call :_wa_isconn _waguid
-if defined _waconn goto wadb_pair_conn
+if defined _waconn goto _wh_pair_conn
 set /a _waw+=1
-if !_waw! GEQ 6 goto wadb_pair_noconn
+if !_waw! GEQ 6 goto _wh_pair_self
 timeout /t 1 /nobreak >nul
-goto wadb_pair_wait
+goto _wh_pair_wait
 
-:wadb_pair_conn
-echo  [%g%OK%w%] Connected as !_waconn!
+:_wh_pair_self
+:: adb did not connect it by itself: connect it by name, else at the connect port the network shows.
+set "_wcname=!_wpN!" & set "_wcguid=!_waguid!" & set "_wcaddr=!_wpC!"
+if not defined _wcaddr call :_wh_scan 1
+if not defined _wcaddr if defined _waguid if defined _whKg_!_waguid! for /f "delims=" %%x in ("!_waguid!") do for /f %%k in ("!_whKg_%%x!") do set "_wcaddr=!_whC[%%k]!"
+call :_wh_connect
+if defined _wcok (set "_waconn=!_wcser!" & goto _wh_pair_conn)
+set "_wvtag=P" & set "_wvmsg=Paired. !_wpN! did not connect yet - type its number once its row says paired."
+goto _wh_after
+
+:_wh_pair_conn
+set "ANDROID_SERIAL=!_waconn!"
+call :_wq_remember _waconn
 call :_wa_save _waguid _waconn
-goto wadb_pair_end
+set "_wvtag=K" & set "_wvmsg=Paired and connected !_wpN! - it is in use now, marked *."
+goto _wh_after
 
-:wadb_pair_noconn
-echo  Not connected yet. Use option [2]: the phone shows up there by name once
-echo  Wireless debugging's main screen is on.
-call :_wa_save _waguid
-goto wadb_pair_end
+:_wh_pair_fail
+set "_wvtag=X" & set "_wvmsg=Pairing failed - adb does not say why: usually a mistyped code, or the dialog closed."
+goto _wh_after_fail
 
-:wadb_pair_noguid
-echo  Now use option [2] to connect. The connect port is the DIFFERENT one on
-echo  the main Wireless-debugging screen.
-goto wadb_pair_end
+:_wh_recon
+:: An offline Wi-Fi connection: drop it, then connect again the freshest way the phone is seen.
+echo  Dropping the dead connection to !_wpN! and connecting again...
+adb disconnect "!_wpS!" <nul >"!DCX_TMP!\disc.txt" 2>&1
+if defined _wpS2 adb disconnect "!_wpS2!" <nul >>"!DCX_TMP!\disc.txt" 2>&1
+call :_wh_cset
+call :_wh_connect
+if defined _wcok goto _wh_conn_ok
+call :_wh_failmsg
+goto _wh_after_fail
 
-:wadb_pair_fail
-echo  [%r%^^!%w%] Pairing failed. adb does not say why: usually the code was mistyped, the
-echo      dialog closed or timed out, or the ip:port was not the pairing dialog's one.
+:_wh_auth
+:: USB debugging not allowed yet: waits up to 30 s for the phone's answer.
+echo  Tap Allow on the phone - tick Always allow from this computer.   [Q] stop
+set "_wgn=0"
 
-:wadb_pair_end
-echo.
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
+:_wh_auth_loop
+call :_wh_state _wpS
+if "!_wcst!"=="device" goto _wh_auth_ok
+set /a _wgn+=1
+if !_wgn! GEQ 30 (set "_wvtag=X" & set "_wvmsg=!_wpN! has not allowed this PC yet - tap Allow on it, then type its number." & goto _wh_after)
+choice /c:QC /n /t 1 /d C >nul
+if errorlevel 2 goto _wh_auth_loop
+goto _wh_after
 
-:wadb_pair_bad
-echo [%r%^^!%w%] Expected a number from the list, an ip:port like 192.168.1.23:37123, and a 6-digit code.
-timeout /t 2 /nobreak >nul
-goto wadb_pair_ask
+:_wh_auth_ok
+set "ANDROID_SERIAL=!_wpS!"
+set "_wvtag=K" & set "_wvmsg=!_wpN! allowed this PC - it is in use now, marked *."
+goto _wh_after
 
-:wadb_connect
-cls
-title Wireless ADB : connect
-call :logo
-echo  Phones on this network with Wireless debugging on ^(Android 11+^):
-call :_wa_scan _adb-tls-connect._tcp 6
-call :_wa_rows
-if "!_wan!"=="0" echo     none found - see Help for why one may not show up.
-echo.
-echo  Or type the ip:port from the MAIN Wireless-debugging screen, or just the IP
-echo  if you used option [3] ^(port 5555 is assumed then^).
+:_wh_none
+:: A row whose number has nothing to do: say why.
+set "_wvtag=I" & set "_wvmsg=!_wpN! is in !_wpT! mode: there is no link to use here."
+if defined _wpU if "!_wpT!"=="offline" (set "_wvtag=X" & set "_wvmsg=!_wpN! is offline on USB - replug the cable, allow debugging, then R.")
+goto _wh_draw
 
-:wadb_connect_ask
-echo.
-set "WIP=" & set /p WIP="Number, or ip[:port] (R = look again, blank = cancel) >> "
-call :_noin WIP || goto dcx_noinput
-if "!WIP!"=="" goto wirelessadb
-if /i "!WIP!"=="R" goto wadb_connect
-set "_wainst="
-call :_wa_pick
-if "!WIP!"=="!WIP::=!" set "WIP=!WIP!:5555"
-call :_tw_safechk WIP || goto wadb_connect_bad
-echo !WIP!| findstr /r "^[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*:[0-9][0-9]*$" >nul || goto wadb_connect_bad
-echo.
-:: adb connect exits 0 for every outcome; only its own words say whether it connected.
-adb connect !WIP! <nul >"!DCX_TMP!\connect.txt" 2>&1
-type "!DCX_TMP!\connect.txt"
-set "_waok="
-findstr /b /c:"connected to " /c:"already connected to " "!DCX_TMP!\connect.txt" >nul 2>&1 && set "_waok=1"
-echo.
-echo  Now attached:
-for /f "skip=1 delims=" %%i in ('adb devices ^<nul 2^>nul') do echo     %%i
-echo.
-if not defined _waok goto wadb_connect_fail
-echo  [%g%OK%w%] Connected to !WIP!
-if defined _wainst call :_wa_save _wainst WIP
-goto wadb_connect_end
+:_wh_r
+:: R, or Enter with nothing better to do: look again. Longer while nothing at all is seen; short
+:: when input looks closed, so a closed input does not wait on every empty read.
+echo  Looking again...
+set "_wvtag=" & set "_wvmsg="
+set "_wvtry=2"
+if "!_whk!"=="0" set "_wvtry=6"
+if defined _NOIN if !_NOIN! GEQ 3 set "_wvtry=1"
+call :_wh_scan !_wvtry!
+goto _wh_draw
 
-:wadb_connect_fail
-echo  [%r%^^!%w%] Not connected. "failed to connect" usually means this PC is not paired with
-echo      the phone yet -^> option [1]; a "(10061)" or "(10060)" at the end means nothing
-echo      answered on that port - it changes after a reboot or re-toggle.
+:_wh_dall
+:: D: drops every Wi-Fi connection, as a bare adb disconnect does; USB is untouched.
+echo  Disconnecting every Wi-Fi connection...
+adb disconnect <nul >"!DCX_TMP!\disc.txt" 2>&1
+if defined ANDROID_SERIAL call :_wifi_ser ANDROID_SERIAL && set "ANDROID_SERIAL="
+set "_wvtag=K" & set "_wvmsg=All Wi-Fi connections dropped, USB untouched. A paired phone's number connects it again."
+goto _wh_after
 
-:wadb_connect_end
-echo.
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
+:_wh_dn
+:: D and a row: that phone only, every Wi-Fi serial it has. USB is left alone.
+for /f %%i in ("!_wirow!") do set "_wik=!_whr[%%i]!"
+call :_wh_load !_wik!
+if defined _wpU (set "_wvtag=X" & set "_wvmsg=!_wpN! is on the USB cable: pull the cable to disconnect it." & goto _wh_draw)
+if not defined _wpS (set "_wvtag=X" & set "_wvmsg=!_wpN! is not connected - there is nothing to drop." & goto _wh_draw)
+echo  Disconnecting !_wpN!...
+adb disconnect "!_wpS!" <nul >"!DCX_TMP!\disc.txt" 2>&1
+if defined _wpS2 adb disconnect "!_wpS2!" <nul >>"!DCX_TMP!\disc.txt" 2>&1
+(findstr /b /c:"disconnected " <"!DCX_TMP!\disc.txt") >nul 2>&1 || goto _wh_dn_fail
+if defined ANDROID_SERIAL if "!ANDROID_SERIAL!"=="!_wpS!" set "ANDROID_SERIAL="
+if defined ANDROID_SERIAL if "!ANDROID_SERIAL!"=="!_wpS2!" set "ANDROID_SERIAL="
+set "_wvtag=K" & set "_wvmsg=Disconnected !_wpN!; USB untouched."
+if defined _wpC set "_wvmsg=Disconnected !_wpN!; its number connects it again. USB untouched."
+goto _wh_after
 
-:wadb_connect_bad
-echo [%r%^^!%w%] Expected a number from the list, or an IPv4 address like 192.168.1.23[:41235].
-timeout /t 2 /nobreak >nul
-goto wadb_connect_ask
+:_wh_dn_fail
+set "_wvtag=X" & set "_wvmsg=adb did not drop !_wpN! - D drops every Wi-Fi connection instead."
+goto _wh_after
 
-:wadb_tcpip
-cls
-title Wireless ADB : enable over USB
-call :logo
-echo  Flips the USB-connected device's adbd into TCP/IP mode on port
-echo  5555 - the classic method: works on any Android version, no
-echo  pairing needed. %y%Needs the cable attached for this one step.%w%
-echo  Reverts on reboot, or via option [5].
-echo.
-echo    [Y] Enable    [N] Cancel
+:_wh_t
+:: T: the phone on the cable goes to Wi-Fi with adb tcpip 5555 - any Android version, no pairing.
+:: Plain T takes the phone in use when it is on USB, else the only phone on USB.
+if defined _wirow goto _wh_t_row
+set "_wik=" & set "_wiku=" & set "_whqu=0"
+for /l %%i in (1,1,!_whn!) do for /f %%k in ("!_whr[%%i]!") do if "!_whcl[%%k]!"=="2" if not "!_whS[%%k]:~0,9!"=="emulator-" (
+    set /a _whqu+=1
+    set "_wik=%%k"
+    if defined _whin[%%k] set "_wiku=%%k"
+)
+if defined _wiku set "_wik=!_wiku!" & goto _wh_t_go
+if "!_whqu!"=="1" goto _wh_t_go
+if "!_whqu!"=="0" (set "_wvtag=X" & set "_wvmsg=T needs a phone on the USB cable with USB debugging allowed." & goto _wh_draw)
+set "_wvtag=X" & set "_wvmsg=Two phones are on the cable - type T and the row, like T2."
+goto _wh_draw
+
+:_wh_t_row
+for /f %%i in ("!_wirow!") do set "_wik=!_whr[%%i]!"
+for /f %%k in ("!_wik!") do if not "!_whcl[%%k]!"=="2" (set "_wvtag=X" & set "_wvmsg=Row !_wirow! is not on the cable - T needs a USB row." & goto _wh_draw)
+
+:_wh_t_go
+call :_wh_load !_wik!
+if "!_wpS:~0,9!"=="emulator-" (set "_wvtag=X" & set "_wvmsg=!_wpN! is an emulator: T is for phones." & goto _wh_draw)
+echo  Switch !_wpN! to Wi-Fi on port 5555? Any Android; U or a reboot undoes it.  [Y] [N]
 :: Ctrl+C makes choice return 0, so not errorlevel 1 goes where N goes.
 choice /c:YN /n >nul
-if errorlevel 2 goto wirelessadb
-if not errorlevel 1 goto wirelessadb
-adb tcpip 5555
-timeout /t 2 /nobreak >nul
-:: Find the phone's Wi-Fi IP in ip route, preferring a wlan line.
+if errorlevel 2 goto _wh_draw
+if not errorlevel 1 goto _wh_draw
+:: The IP first, while adb still reaches the phone on USB: a wlan route's, else any route's.
 set "WDEVIP="
-for /f "delims=" %%l in ('adb shell ip route ^<nul 2^>nul ^| findstr /C:"wlan"') do if not defined WDEVIP set "_wr=%%l" & call :_wadb_src
-if not defined WDEVIP for /f "delims=" %%l in ('adb shell ip route ^<nul 2^>nul ^| findstr /C:" src "') do if not defined WDEVIP set "_wr=%%l" & call :_wadb_src
-echo.
-if defined WDEVIP (
-    echo  Phone Wi-Fi IP detected: %g%!WDEVIP!%w%
-    echo.
-    echo    [Y] Connect to !WDEVIP!:5555 now    [N] Not yet
-    rem Ctrl+C makes choice return 0, so not errorlevel 1 goes where N goes.
-    choice /c:YN /n >nul
-    if errorlevel 2 goto wirelessadb
-    if not errorlevel 1 goto wirelessadb
-    adb connect !WDEVIP!:5555 <nul >"!DCX_TMP!\connect.txt" 2>&1
-    type "!DCX_TMP!\connect.txt"
-    echo.
-    rem adb connect exits 0 for every outcome; only its own words say whether it connected.
-    findstr /b /c:"connected to " /c:"already connected to " "!DCX_TMP!\connect.txt" >nul 2>&1 || goto wadb_tcpip_fail
-    echo  You can unplug the cable now. If the list shows the device
-    echo  twice, USB and Wi-Fi are both attached - that's normal.
-    for /f "skip=1 delims=" %%i in ('adb devices ^<nul 2^>nul') do echo     %%i
-) else (
-    echo  Could not auto-detect the IP - the phone may be off Wi-Fi.
-    echo  Find it under Settings -^> About phone -^> Status, then use
-    echo  option [2].
+call :_wh_routes
+set /p WDEVIP=<"!DCX_TMP!\route_w.txt"
+if not defined WDEVIP set /p WDEVIP=<"!DCX_TMP!\route_s.txt"
+adb -s !_wpS! tcpip 5555 <nul >"!DCX_TMP!\tcpip.txt" 2>&1
+(findstr /b /c:"restarting in TCP mode" <"!DCX_TMP!\tcpip.txt") >nul 2>&1 || goto _wh_t_fail
+timeout /t 2 /nobreak >nul
+if not defined WDEVIP (set "_wvtag=X" & set "_wvmsg=!_wpN! is on port 5555 now, but its Wi-Fi IP was not readable: type it." & goto _wh_after)
+echo  Phone Wi-Fi IP: !WDEVIP! - connecting to !WDEVIP!:5555...
+set "_wser_!WDEVIP!_5555=!_wpN!"
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr=!WDEVIP!:5555"
+call :_wh_connect
+if not defined _wcok (set "_wvtag=X" & set "_wvmsg=Not connected over Wi-Fi - keep the cable in. Same network? Then type !WDEVIP!." & goto _wh_after_fail)
+set "ANDROID_SERIAL=!_wcser!"
+set "_wvtag=K" & set "_wvmsg=!_wpN! is on Wi-Fi as !_wcser! and in use: the cable can go."
+goto _wh_after
+
+:_wh_t_fail
+set "_wcline="
+set /p _wcline=<"!DCX_TMP!\tcpip.txt"
+:: The phone wrote this answer: shown only when it is plain text.
+if defined _wcline for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+-:,' " %%c in ("!_wcline!a") do set "_wcline=an answer DCX does not print"
+if not defined _wcline set "_wcline=no answer from adb"
+set "_wvtag=X" & set "_wvmsg=adb tcpip did not switch !_wpN!: !_wcline:~0,40!"
+goto _wh_after
+
+:_wh_u
+:: U: a phone on Wi-Fi through adb tcpip goes back to USB mode. adb usb cannot end Android 11+
+:: Wireless debugging, so a phone connected that way is refused without asking adb.
+if defined _wirow goto _wh_u_row
+set "_wik=" & set "_wiku=" & set "_whqu=0"
+for /l %%i in (1,1,!_whn!) do for /f %%k in ("!_whr[%%i]!") do if "!_whcl[%%k]!"=="1" (
+    if defined _whin[%%k] if defined _whcz[%%k] set "_wiku=%%k"
+    if defined _whcz[%%k] set /a _whqu+=1 & set "_wik=%%k"
 )
-echo.
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
-:wadb_tcpip_fail
-echo  [%r%^^!%w%] Not connected over Wi-Fi - keep the cable in. Check that the phone and the PC are
-echo      on the same network, then try option [2] with !WDEVIP!.
-echo.
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
+if defined _wiku set "_wik=!_wiku!" & goto _wh_u_go
+if "!_whqu!"=="1" goto _wh_u_go
+if "!_whqu!"=="0" (set "_wvtag=X" & set "_wvmsg=No phone here is on Wi-Fi through adb tcpip; D drops a Wireless debugging connection." & goto _wh_draw)
+set "_wvtag=X" & set "_wvmsg=Two phones are on Wi-Fi through adb tcpip - type U and the row, like U2."
+goto _wh_draw
 
-:_wa_scan
-:: Arg 1 = the mDNS service type (_adb-tls-pairing._tcp or _adb-tls-connect._tcp), arg 2 = tries.
-:: Fills _wai[n] instance (adb-<serial>-<id>, the same name in both lists), _wap[n] ip:port and
-:: _wal[n] the name DCX saved for it, n = 1.._wan. adb answers from its server's cache, which fills
-:: a few seconds after the server starts, so an empty list is read again once a second. Any device
-:: on the network can announce a name, so every line is checked before use, with delayed
-:: expansion off while it is read.
-for /f "delims==" %%v in ('set _wai[ 2^>nul') do set "%%v="
-for /f "delims==" %%v in ('set _wap[ 2^>nul') do set "%%v="
-for /f "delims==" %%v in ('set _wal[ 2^>nul') do set "%%v="
-for /f "delims==" %%v in ('set _waS_ 2^>nul') do set "%%v="
-set "_wan=0" & set "_wat=0"
+:_wh_u_row
+for /f %%i in ("!_wirow!") do set "_wik=!_whr[%%i]!"
+for /f %%k in ("!_wik!") do if not "!_whcl[%%k]!"=="1" (set "_wvtag=X" & set "_wvmsg=Row !_wirow! is not connected over Wi-Fi - U needs one that is." & goto _wh_draw)
 
-:_wa_scan_again
-set /a _wat+=1
-adb mdns services <nul >"!DCX_TMP!\mdns.txt" 2>nul
-type nul >"!DCX_TMP!\mdns_ok.txt"
-for /f "usebackq skip=1 tokens=1-3" %%a in ("!DCX_TMP!\mdns.txt") do (
+:_wh_u_go
+call :_wh_load !_wik!
+for /f %%k in ("!_wik!") do set "_wiro=!_whrw[%%k]!"
+if not defined _wpZ (set "_wvtag=X" & set "_wvmsg=!_wpN! uses Wireless debugging, which adb usb cannot end: D!_wiro! drops it." & goto _wh_draw)
+echo  Switching !_wpN! back to USB mode...
+:: adb usb exits 0 whenever adbd answered, so the verdict is read from adb devices a few seconds later.
+adb -s !_wpS! usb <nul >"!DCX_TMP!\usb.txt" 2>&1
+set "_usbrc=!errorlevel!"
+if not "!_usbrc!"=="0" (set "_wvtag=X" & set "_wvmsg=adb usb returned !_usbrc! - nothing switched. It is for phones put on Wi-Fi with T." & goto _wh_after_fail)
+echo  Waiting 6 s for adb to settle...
+timeout /t 6 /nobreak >nul
+call :_wh_state _wpS
+if "!_wcst!"=="device" (set "_wvtag=X" & set "_wvmsg=!_wpN! is still on Wi-Fi: Wireless debugging is on. D!_wiro! drops the connection." & goto _wh_after)
+:: Its Wi-Fi entry now only waits to time out: drop it.
+adb disconnect !_wpS! <nul >nul 2>&1
+if defined ANDROID_SERIAL if "!ANDROID_SERIAL!"=="!_wpS!" set "ANDROID_SERIAL="
+set "_wvtag=K" & set "_wvmsg=!_wpN! left Wi-Fi: adb no longer lists it there. Plug in the cable to use it."
+goto _wh_after
+
+:_wh_back
+:: B: back to DCX. The phone in use is attached: straight back. Another is: the picker, which asks
+:: only when two are. Nothing attached and DCX started here from its first screen: back to that
+:: screen, which waits for a phone again. From the main menu, the first B warns.
+set "_wcst="
+if defined ANDROID_SERIAL call :_wh_state ANDROID_SERIAL
+if "!_wcst!"=="device" goto _wh_todcx
+set "_wcst="
+for /f "skip=1 %ADBTOK%" %%a in ('adb devices ^<nul 2^>nul') do (
+    if "%%b"=="device" set "_wcst=device"
+    if "%%c"=="device" set "_wcst=device"
+)
+if defined _wcst (call :pick_device & goto _wh_todcx)
+if defined _wvstart (set "_wvstart=" & goto startup_wait)
+if defined _wvbk (set "_wvbk=" & call :pick_device & goto _wh_todcx)
+set "_wvbk=1"
+set "_wvtag=N" & set "_wvmsg=No phone is connected yet - B again goes to the main menu anyway."
+goto _wh_draw
+
+:_wh_after_fail
+:: A default from Enter that failed: Enter looks again next time instead of repeating it.
+if defined _wvfromdef set "_wvfail=1"
+
+:_wh_after
+set "_wvfromdef="
+call :_wh_scan 1
+goto _wh_draw
+
+:_wh_count
+:: DCX's first screen opened Wireless ADB and it connected a paired phone by itself: DCX starts
+:: with that phone in 3 s unless S is pressed.
+set "_wvcount="
+echo  [%g%OK%w%] !_wvcname! connected. Starting DCX with it in 3 s - [S] stay here
+choice /c:SC /n /t 3 /d C >nul
+if errorlevel 2 goto _wh_todcx
+goto _wh_draw
+
+:_wh_auto
+:: When a visit starts with nothing connected and exactly one paired phone ready, connect it: from
+:: DCX's first screen that needs no key at all. Not with DCX_WADB_NOAUTO set, nor while adb lists a
+:: device DCX cannot read or more phones than the list holds.
+if not defined _wvauto exit /b
+set "_wvauto="
+if defined DCX_WADB_NOAUTO exit /b
+set "_whqd=0" & set "_whqc=0" & set "_whq1="
+for /l %%k in (1,1,!_whk!) do (
+    if "!_whT[%%k]!"=="device" set /a _whqd+=1
+    if "!_whac[%%k]!"=="CONN" set /a _whqc+=1 & set "_whq1=%%k"
+)
+if not "!_whqd!"=="0" exit /b
+if !_whunr! GTR 0 exit /b
+if !_whmore! GTR 0 exit /b
+if not "!_whqc!"=="1" exit /b
+call :_wh_load !_whq1!
+echo  Connecting your paired phone !_wpN! at !_wpC!...
+call :_wh_cset
+call :_wh_connect
+if not defined _wcok goto _wh_auto_fail
+set "ANDROID_SERIAL=!_wcser!"
+if defined _wpG call :_wa_save _wpG _wcser
+call :_wh_scan 1
+:: Its name as the fresh list has it: connected, adb now reports its model.
+set "_wvcname=!_wpN!"
+for /l %%k in (1,1,!_whk!) do if defined _whin[%%k] set "_wvcname=!_whnm[%%k]!"
+if defined _wvstart (set "_wvcount=1" & exit /b)
+set "_wvtag=K" & set "_wvmsg=Connected your paired phone !_wvcname! - it is in use now, marked *."
+exit /b
+
+:_wh_auto_fail
+if "!_wcwhy!"=="refused" if defined _wpG set "_wtl_!_wpG!=1"
+call :_wh_failmsg
+call :_wh_scan 1
+exit /b
+
+:_wh_status
+:: The status line: the last action's result, shown once; else a hint.
+if not defined _wvtag if defined _whqr set "_wvtag=I" & set "_wvmsg=A QR pairing dialog is open for another program's code - Q shows DCX's own, P pairs by code."
+if not defined _wvtag if defined _whqrd set "_wvtag=I" & set "_wvmsg=A phone still waits on a DCX QR code - Q draws a new one to scan, or cancel it there."
+if not defined _wvtag (echo. & exit /b)
+if "!_wvtag!"=="K" echo  [%g%OK%w%] !_wvmsg!
+if "!_wvtag!"=="P" echo  [%g%+%w%] !_wvmsg!
+if "!_wvtag!"=="X" echo  [%r%^^!%w%] !_wvmsg!
+if "!_wvtag!"=="I" echo  [%b%i%w%] !_wvmsg!
+if "!_wvtag!"=="N" echo  !_wvmsg!
+set "_wvtag=" & set "_wvmsg="
+exit /b
+
+:_wh_def
+:: The Enter default, printed in the prompt: back to DCX with the phone in use (or the only one
+:: connected), else connect the one paired phone, else pair the one phone whose pairing dialog is
+:: open, else look again. One that just failed is not offered again.
+set "_wvdef=R" & set "_wvdeft=look again"
+if defined _wvfail exit /b
+set "_whqd=0" & set "_whq1=" & set "_whqt=" & set "_whqc=0" & set "_whq2=" & set "_whqp=0" & set "_whq3="
+for /l %%i in (1,1,!_whn!) do for /f %%k in ("!_whr[%%i]!") do (
+    if "!_whT[%%k]!"=="device" set /a _whqd+=1 & set "_whq1=%%k"
+    if "!_whT[%%k]!"=="device" if defined _whin[%%k] set "_whqt=%%k"
+    if "!_whac[%%k]!"=="CONN" set /a _whqc+=1 & set "_whq2=%%i"
+    if "!_whac[%%k]!"=="PAIR" set /a _whqp+=1 & set "_whq3=%%i"
+)
+if not defined _whqt if "!_whqd!"=="1" set "_whqt=!_whq1!"
+:: Not yet the one in use: its own number makes it so, and needs no picker.
+if defined _whqt for /f %%k in ("!_whqt!") do (set "_wvdef=B" & set "_wvdeft=back to DCX with !_whnm[%%k]!" & if not defined _whin[%%k] set "_wvdef=!_whrw[%%k]!")
+if defined _whqt exit /b
+if "!_whqc!"=="1" for /f %%i in ("!_whq2!") do for /f %%k in ("!_whr[%%i]!") do (set "_wvdef=%%i" & set "_wvdeft=connect !_whnm[%%k]!" & exit /b)
+if "!_whqp!"=="1" for /f %%i in ("!_whq3!") do for /f %%k in ("!_whr[%%i]!") do (set "_wvdef=%%i" & set "_wvdeft=pair !_whnm[%%k]!" & exit /b)
+exit /b
+
+:_wh_inuse
+:: The phone DCX's commands go to (ANDROID_SERIAL), marked * in the list.
+set "_whqi=none yet"
+if defined ANDROID_SERIAL set "_whqi=!ANDROID_SERIAL:~0,24! - not attached now"
+for /l %%k in (1,1,!_whk!) do if defined _whin[%%k] (
+    set "_whqi=!_whnm[%%k]! over Wi-Fi"
+    if defined _whU[%%k] set "_whqi=!_whnm[%%k]! over USB"
+    if not "!_whT[%%k]!"=="device" set "_whqi=!_whqi!, !_whT[%%k]!"
+)
+echo  In use by DCX: !_whqi!
+exit /b
+
+:_wh_line
+:: Row %1: marker, number, name, status word, address, and what its number does (# = the row).
+set "_whqk=!_whr[%~1]!"
+for /f %%k in ("!_whqk!") do (
+    set "_whqn=!_whnm[%%k]!                    "
+    set "_whqw=!_whw[%%k]!            "
+    set "_whqa=!_whad[%%k]!                     "
+    set "_whqc=!_whco[%%k]!"
+    set "_whqx=!_whtx[%%k]!"
+    set "_whqm= "
+    if defined _whin[%%k] set "_whqm=%gold%*%w%"
+)
+set "_whqx=!_whqx:#=%~1!"
+echo   !_whqm! %g%[%w%%~1%g%]%w%  !_whqn:~0,20! !_whqc!!_whqw:~0,12!%w% !_whqa:~0,21!  !_whqx!
+exit /b
+
+:_wh_info
+:: One line under the list: phones not shown, connections DCX cannot read, announcements not read,
+:: saved phones not seen.
+if !_whmore! GTR 0 goto _wh_info_more
+if !_whunr! GTR 0 goto _wh_info_unr
+if defined _whmdrop goto _wh_info_drop
+if !_whon! GTR 0 goto _wh_info_seen
+exit /b
+
+:_wh_info_drop
+echo    adb's network search listed over 200 lines; DCX read the first 200.
+exit /b
+
+:_wh_info_more
+echo    +!_whmore! more not shown - type the phone's ip:port, or D to drop every Wi-Fi connection.
+exit /b
+
+:_wh_info_unr
+echo    adb also lists !_whunr! connection^(s^) under a name DCX cannot read - type its ip:port.
+exit /b
+
+:_wh_info_seen
+:: Newest first (the file's end), each name once, three at most.
+set "_whq=" & set "_whqn=0" & set "_whqh1=" & set "_whqh2="
+for /l %%j in (!_whon!,-1,1) do if !_whqn! LSS 3 (
+    set "_whqy=!_whO[%%j]:~0,20!"
+    call :_wh_info_add
+)
+echo  Here before, not seen now: !_whq!
+exit /b
+
+:_wh_info_add
+if "!_whqy!"=="!_whqh1!" exit /b
+if "!_whqy!"=="!_whqh2!" exit /b
+set /a _whqn+=1
+set "_whqh!_whqn!=!_whqy!"
+if defined _whq (set "_whq=!_whq!, !_whqy!") else set "_whq=!_whqy!"
+exit /b
+
+:_wh_num
+:: Arg 1 = NAME of a variable. _wirow = its value when it is one digit 1-9 naming a row of the list
+:: as drawn, else empty. No set /a: it reads a leading 0 as octal.
+set "_wirow="
+set "_wix=!%~1!"
+if not defined _wix exit /b
+if not "!_wix:~1!"=="" exit /b
+for /f "eol=0 delims=0123456789" %%c in ("!_wix!") do exit /b
+if "!_wix!"=="0" exit /b
+if not defined _whr[!_wix!] exit /b
+set "_wirow=!_wix!"
+exit /b
+
+:_wh_code6
+:: Arg 1 = NAME of a variable. errorlevel 0 when it holds exactly six digits.
+set "_wix=!%~1!"
+if not defined _wix exit /b 1
+if "!_wix:~5,1!"=="" exit /b 1
+if not "!_wix:~6!"=="" exit /b 1
+for /f "eol=0 delims=0123456789" %%c in ("!_wix!") do exit /b 1
+exit /b 0
+
+:_wh_ipport
+:: Arg 1 = NAME of a variable. errorlevel 0 when it reads n.n.n.n:port, digits only. Checked in this
+:: shell: an echo into a findstr pipe would run a & or | in the value.
+set "_wix=!%~1!"
+if not defined _wix exit /b 1
+for /f "eol=0 delims=0123456789.:" %%c in ("!_wix!") do exit /b 1
+set "_wia1=" & set "_wia2=" & set "_wiaq="
+for /f "tokens=1* delims=:" %%a in ("!_wix!") do set "_wia1=%%a" & set "_wia2=%%b"
+if not "!_wia1!:!_wia2!"=="!_wix!" exit /b 1
+if not defined _wia2 exit /b 1
+for /f "eol=0 delims=0123456789" %%c in ("!_wia2!") do exit /b 1
+for /f "tokens=1-5 delims=." %%a in ("!_wia1!") do if "%%e"=="" if not "%%d"=="" if "%%a.%%b.%%c.%%d"=="!_wia1!" set "_wiaq=1"
+if not defined _wiaq exit /b 1
+:: Plain decimal octets, 0 to 255: Windows reads 010 as octal 8, and adb cannot resolve such a form.
+for /f "tokens=1-4 delims=." %%a in ("!_wia1!") do for %%o in (%%a %%b %%c %%d) do (
+    set "_wio=%%o"
+    if not "!_wio:~3!"=="" exit /b 1
+    if not "!_wio!"=="0" if "!_wio:~0,1!"=="0" exit /b 1
+    if %%o GTR 255 exit /b 1
+)
+exit /b 0
+
+:_wh_pcount
+:: _whqp = how many listed phones, not connected, have their pairing dialog open; _wik the last.
+set "_whqp=0" & set "_wik="
+for /l %%k in (1,1,!_whk!) do if defined _whrw[%%k] if defined _whP[%%k] if not "!_whT[%%k]!"=="device" set /a _whqp+=1 & set "_wik=%%k"
+exit /b
+
+:_wh_load
+:: Copies phone %1's fields into _wp*, which outlive the rescan an action ends with.
+set "_wpidx=%~1"
+set "_wpG=!_whG[%~1]!"
+set "_wpC=!_whC[%~1]!"
+set "_wpP=!_whP[%~1]!"
+set "_wpA=!_whA[%~1]!"
+set "_wpS=!_whS[%~1]!"
+set "_wpS2=!_whS2[%~1]!"
+set "_wpT=!_whT[%~1]!"
+set "_wpD=!_whD[%~1]!"
+set "_wpU=!_whU[%~1]!"
+set "_wpN=!_whnm[%~1]!"
+set "_wpK=!_whKp[%~1]!"
+set "_wpZ=!_whcz[%~1]!"
+exit /b
+
+:_wh_clr
+for %%f in (idx G C P A S S2 T D U N K Z) do set "_wp%%f="
+exit /b
+
+:_wh_cset
+:: How to connect the loaded phone: by adb's network name when it is announced (no second entry
+:: appears in adb devices), with its ip:port to fall back on - its connect port, its adb tcpip
+:: port, or the address it had.
+set "_wcname=!_wpN!" & set "_wcguid=" & set "_wcaddr="
+if defined _wpC if defined _wpG set "_wcguid=!_wpG!"
+if defined _wpC set "_wcaddr=!_wpC!"
+if not defined _wcaddr if defined _wpA set "_wcaddr=!_wpA!"
+if not defined _wcaddr if defined _wpS if not defined _wpD if not "!_wpS::=!"=="!_wpS!" if "!_wpS:._adb=!"=="!_wpS!" set "_wcaddr=!_wpS!"
+exit /b
+
+:_wh_connect
+:: Connects _wcname: by adb's network name _wcguid._adb-tls-connect._tcp when given - the serial
+:: adb's own automatic connection uses - else, or when adb cannot resolve that name, by _wcaddr.
+:: adb connect exits 0 whatever happens: the verdict is its own words. Sets _wcok, _wcser (the
+:: serial adb lists now), _wcwhy (refused, noanswer, auth or other) and _wcline (its answer).
+set "_wcok=" & set "_wcser=" & set "_wcwhy=" & set "_wcre=" & set "_wctry=!_wcaddr!"
+if defined _wcguid set "_wctry=!_wcguid!._adb-tls-connect._tcp"
+if not defined _wctry (set "_wcwhy=other" & set "_wcline=no address known" & exit /b)
+
+:_wh_connect_go
+adb connect !_wctry! <nul >"!DCX_TMP!\connect.txt" 2>&1
+set "_wcline="
+set /p _wcline=<"!DCX_TMP!\connect.txt"
+if not defined _wcline set "_wcline=nothing"
+(findstr /b /c:"connected to " /c:"already connected to " <"!DCX_TMP!\connect.txt") >nul 2>&1 && goto _wh_connect_ok
+set "_wcwhy=other"
+:: An Android 11+ phone that does not trust this PC answers failed to connect; failed to
+:: authenticate is the adb tcpip prompt not allowed; cannot connect is nothing answering.
+(findstr /b /c:"failed to connect to " <"!DCX_TMP!\connect.txt") >nul 2>&1 && set "_wcwhy=refused"
+(findstr /b /c:"failed to authenticate to " <"!DCX_TMP!\connect.txt") >nul 2>&1 && set "_wcwhy=auth"
+(findstr /c:"cannot connect to " /c:"(10060)" /c:"(10061)" <"!DCX_TMP!\connect.txt") >nul 2>&1 && set "_wcwhy=noanswer"
+if not "!_wcwhy!"=="other" exit /b
+if not defined _wcaddr exit /b
+if "!_wctry!"=="!_wcaddr!" exit /b
+set "_wctry=!_wcaddr!"
+goto _wh_connect_go
+
+:_wh_connect_ok
+:: The serial adb lists now is the text after "connected to", if it is a plain one.
+set "_wcok=1"
+set "_wcser=!_wcline:already connected to =!"
+set "_wcser=!_wcser:connected to =!"
+if not defined _wcser set "_wcser=!_wctry!"
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-" %%c in ("!_wcser!a") do set "_wcser=!_wctry!"
+if not "!_wcser:~90!"=="" set "_wcser=!_wctry!"
+:: adb says already connected for an entry it keeps in any state: one that is not in state device
+:: is dropped and connected once more.
+if not "!_wcline:~0,8!"=="already " exit /b
+call :_wh_state _wcser
+if "!_wcst!"=="device" exit /b
+if defined _wcre (set "_wcok=" & set "_wcwhy=other" & set "_wcline=adb holds it, but not as a working connection" & exit /b)
+set "_wcre=1" & set "_wcok="
+adb disconnect !_wcser! <nul >nul 2>&1
+goto _wh_connect_go
+
+:_wh_failmsg
+:: The status line for a connect that failed, from adb's own words.
+set "_wvtag=X"
+set "_wvmsg=Not connected. adb said: !_wcline:~0,50!"
+if "!_wcwhy!"=="refused" set "_wvmsg=!_wcname! did not let this PC in - it may have forgotten it: pair it again."
+if "!_wcwhy!"=="noanswer" set "_wvmsg=Nothing answered from !_wcname! - asleep, off this Wi-Fi, or a new port: R."
+if "!_wcwhy!"=="auth" set "_wvmsg=Tap Allow on the debugging prompt of !_wcname!, then type its number again."
+exit /b
+
+:_wh_state
+:: Arg 1 = NAME of a variable holding a serial. _wcst = its state in adb devices, empty when absent.
+:: Each line is read with delayed expansion off, so a serial written as !name! matches nothing.
+set "_wcst="
+type nul >"!DCX_TMP!\state.txt"
+for /f "skip=1 %ADBTOK%" %%a in ('adb devices ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wsx=%%a"
+    set "_wsy=%%b"
+    setlocal EnableDelayedExpansion
+    if "!_wsx!"=="!%~1!" for %%w in (device offline unauthorized authorizing connecting bootloader recovery rescue sideload host detached) do if "!_wsy!"=="%%w" >"!DCX_TMP!\state.txt" echo %%w
+    endlocal
+    endlocal
+)
+set /p _wcst=<"!DCX_TMP!\state.txt"
+exit /b
+
+:_wh_pwatch
+:: Arg 1 = seconds. Watches adb's network search for the pairing dialog of phone _wpG - by its name,
+:: or by its serial and IP when the two names differ - or for any one when _wpG is empty. A dot
+:: every 2 s; Q stops. Sets _wgP (the dialog's ip:port) and _wgI (its name) when found.
+set "_wgP=" & set "_wgI=" & set "_wgn=0" & set "_wgq="
+
+:_wh_pwatch_look
+call :_wh_mread
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do (
+    if "%%a"=="Q" if not defined _wgq set "_wgq=1" & echo. & echo  That is another program's QR code: tap Pair device with pairing code - or Q twice for DCX's own.
+    if "%%a"=="P" if not defined _wgP (
+        set "_whx=%%b"
+        set "_why=%%c"
+        call :_wh_pmatch
+    )
+)
+if defined _wgP exit /b
+set /a _wgn+=1
+if !_wgn! GEQ %~1 exit /b
+set /a "_wgm=_wgn %% 2"
+if "!_wgm!"=="0" <nul set /p "=."
+choice /c:QC /n /t 1 /d C >nul
+if errorlevel 2 goto _wh_pwatch_look
+exit /b
+
+:_wh_pmatch
+:: _whx and _why = a pairing dialog's name and ip:port: is it phone _wpG's?
+if not defined _wpG goto _wh_pmatch_yes
+if "!_whx!"=="!_wpG!" goto _wh_pmatch_yes
+set "_whpx=!_whx:~0,-6!"
+set "_whpy=!_wpG:~0,-6!"
+if not "!_whpx:~0,4!"=="adb-" exit /b
+if not "!_whpx:~-1!"=="-" exit /b
+if not "!_whpx!"=="!_whpy!" exit /b
+if not defined _wpC exit /b
+for /f "delims=:" %%i in ("!_why!") do for /f "delims=:" %%j in ("!_wpC!") do if not "%%i"=="%%j" exit /b
+
+:_wh_pmatch_yes
+set "_wgP=!_why!" & set "_wgI=!_whx!"
+exit /b
+
+:_wh_scan
+:: Arg 1 = how many times to ask adb's network search while it has found nothing: adb answers from
+:: its server's cache, which fills a few seconds after the server starts. Reads adb devices, adb
+:: devices -l and adb mdns services and builds the list the hub draws. Every line a phone or the
+:: network can write is checked before use, read with delayed expansion off.
+for /f "delims==" %%v in ('set _wh 2^>nul') do set "%%v="
+set "_whtry=0" & set "_whunr=0" & set "_whqr=" & set "_whmore=0" & set "_whn=0" & set "_whon=0"
+adb devices <nul >"!DCX_TMP!\devs.txt" 2>nul
+type nul >"!DCX_TMP!\devs_ok.txt"
+for /f "usebackq skip=1 %ADBTOK%" %%a in ("!DCX_TMP!\devs.txt") do (
     setlocal DisableDelayedExpansion
     set "_wx1=%%a"
     set "_wx2=%%b"
     set "_wx3=%%c"
-    call :_wa_take %1
+    call :_wh_dtake
     endlocal
 )
-for /f "usebackq tokens=1,2" %%a in ("!DCX_TMP!\mdns_ok.txt") do call :_wa_put %%a %%b
-if !_wan! GEQ 1 exit /b
-if !_wat! GEQ %~2 exit /b
-timeout /t 1 /nobreak >nul
-goto _wa_scan_again
+type nul >"!DCX_TMP!\devl_ok.txt"
+call :_wh_lread >nul
 
-:_wa_take
-:: _wx1.._wx3 = one answer line (instance, type, ip:port), delayed expansion off. Arg 1 = wanted type.
-:: Keeps lines of that type with a plain name and a real IPv4 ip:port.
+:_wh_scan_m
+set /a _whtry+=1
+call :_wh_mread
+for %%z in ("!DCX_TMP!\mdns_ok.txt") do if %%~zz GTR 0 goto _wh_build
+if !_whtry! GEQ %~1 goto _wh_build
+timeout /t 1 /nobreak >nul
+goto _wh_scan_m
+
+:_wh_build
+:: Phones 1.._whk, each started by the first place it shows up: _whG its adb name, adb-<serial>-<id>;
+:: _whC its connect ip:port, _whP its pairing dialog's, _whA its adb tcpip one; _whS and _whT its
+:: best adb connection and that one's state, _whS2 a second Wi-Fi one (the same phone by name and
+:: by ip:port); _whU 1 on USB, _whD 1 when _whS holds a space. _whKg_<name> and _whKi_<ip_port>
+:: give a phone's number. At most 30 phones come from announcements, which anyone on the network can
+:: make; a phone adb is connected to is always built. _whKx_<name> marks one counted past the cap.
+set "_whk=0"
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do (
+    if "%%a"=="Q" set "_whqr=1"
+    if "%%a"=="R" set "_whqrd=1"
+    if "%%a"=="C" if not defined _whKg_%%b if !_whk! GEQ 30 if not defined _whKx_%%b set /a _whmore+=1 & set "_whKx_%%b=1"
+    if "%%a"=="C" if not defined _whKg_%%b if !_whk! LSS 30 (
+        set /a _whk+=1
+        set "_whKg_%%b=!_whk!"
+        set "_whG[!_whk!]=%%b"
+        set "_whC[!_whk!]=%%c"
+        set "_whx=%%c"
+        set "_whKi_!_whx::=_!=!_whk!"
+    )
+)
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do if "%%a"=="P" (
+    set "_whx=%%b"
+    set "_why=%%c"
+    call :_wh_addp
+)
+for /f "usebackq tokens=1-3" %%a in ("!DCX_TMP!\mdns_ok.txt") do if "%%a"=="A" (
+    set "_whx=%%b"
+    set "_why=%%c"
+    call :_wh_adda
+)
+for /f "usebackq tokens=1-4" %%a in ("!DCX_TMP!\devs_ok.txt") do (
+    set "_whx=%%b"
+    set "_whst=%%c"
+    set "_whsr=%%b"
+    set "_whdup="
+    if "%%a"=="U" set /a _whunr+=1
+    if "%%a"=="N" set "_whsr=%%d" & call :_wh_addn
+    if "%%a"=="D" set "_whsr=%%b %%d" & set "_whdup=1" & call :_wh_addn
+    if "%%a"=="I" call :_wh_addi
+    if "%%a"=="S" call :_wh_adds
+)
+:: The model adb lists for each connection, by serial (: as _).
+for /f "usebackq tokens=1,* delims=~" %%a in ("!DCX_TMP!\devl_ok.txt") do (
+    set "_whx=%%a"
+    set "_whMd_!_whx::=_!=%%b"
+)
+:: The serials on the list, so a saved phone reset since - a new adb name, the same serial - is not
+:: also shown as missing.
+for /l %%k in (1,1,!_whk!) do if defined _whG[%%k] (
+    set "_whx=!_whG[%%k]!"
+    if "!_whx:~0,4!"=="adb-" set "_whSp_!_whx:~4,-7!=1"
+)
+if exist "!PROFDIR!\wifi_phones.txt" for /f "usebackq tokens=1,* delims=~" %%a in ("!PROFDIR!\wifi_phones.txt") do (
+    set "_whx=%%a"
+    set "_why=%%b"
+    call :_wh_saved
+)
+for /l %%k in (1,1,!_whk!) do call :_wh_phone %%k
+:: Rows: the phone in use first, then by state group, nine at most.
+for /l %%k in (1,1,!_whk!) do if defined _whin[%%k] if defined _whcl[%%k] call :_wh_row %%k
+for /l %%c in (1,1,11) do for /l %%k in (1,1,!_whk!) do if "!_whcl[%%k]!"=="%%c" if not defined _whin[%%k] call :_wh_row %%k
+if not "!_whk!"=="0" exit /b
+:: Nothing at all: once a visit, ask adb whether its network search runs at all.
+if defined _wvmd exit /b
+set "_wvmd=1"
+adb mdns check <nul >"!DCX_TMP!\mdnschk.txt" 2>&1
+set "_whx="
+set /p _whx=<"!DCX_TMP!\mdnschk.txt"
+if defined _whx if "!_whx:~0,5!"=="ERROR" set "_wvmdl=!_whx:~0,60!"
+exit /b
+
+:_wh_mread
+:: One look at adb's network search: mdns.txt as adb prints it, mdns_ok.txt the lines kept, of
+:: the first 200; _whmdrop says there were more.
+adb mdns services <nul >"!DCX_TMP!\mdns.txt" 2>nul
+type nul >"!DCX_TMP!\mdns_ok.txt"
+set "_wml=0"
+for /f "usebackq skip=1 tokens=1-4" %%a in ("!DCX_TMP!\mdns.txt") do (
+    set /a _wml+=1
+    if !_wml! LEQ 200 (
+        setlocal DisableDelayedExpansion
+        set "_wx1=%%a"
+        set "_wx2=%%b"
+        set "_wx3=%%c"
+        set "_wx4=%%d"
+        call :_wh_mtake
+        endlocal
+    )
+)
+if !_wml! GTR 200 set "_whmdrop=1"
+exit /b
+
+:_wh_mtake
+:: _wx1.._wx4 = one line of adb mdns services, delayed expansion off. Keeps adb's three service
+:: types (one trailing dot allowed: the Bonjour backend) with a plain name and an IPv4 ip:port, and
+:: writes "<type> <name> <ip:port>": C = Wireless debugging is on (its connect port), P = its pairing
+:: dialog is open, A = adb tcpip. A name announced twice reads "name (2)" and is kept as name. A QR
+:: pairing dialog (studio-...) is written as Q alone: its name is random text, never read further.
 setlocal EnableDelayedExpansion
-if not "!_wx2!"=="%~1" (endlocal & exit /b)
+if "!_wx2:~0,1!"=="(" set "_wx2=!_wx3!" & set "_wx3=!_wx4!"
 if not defined _wx1 (endlocal & exit /b)
+if not defined _wx2 (endlocal & exit /b)
 if not defined _wx3 (endlocal & exit /b)
+set "_wxt=!_wx2!"
+if "!_wxt:~-1!"=="." set "_wxt=!_wxt:~0,-1!"
+set "_wxl="
+if "!_wxt!"=="_adb-tls-connect._tcp" set "_wxl=C"
+if "!_wxt!"=="_adb-tls-pairing._tcp" set "_wxl=P"
+if "!_wxt!"=="_adb._tcp" set "_wxl=A"
+if not defined _wxl (endlocal & exit /b)
+if "!_wxl!"=="P" if /i "!_wx1:~0,7!"=="studio-" (>>"!DCX_TMP!\mdns_ok.txt" echo Q& endlocal & exit /b)
+:: DCX's own QR code (DCX-...): R <name> <ip:port>, read by the QR screen; the hub only notes it.
+if "!_wxl!"=="P" if /i "!_wx1:~0,4!"=="DCX-" set "_wxl=R"
 if not "!_wx1:~64!"=="" (endlocal & exit /b)
 :: eol is one of the allowed characters, or text after a ; would never be checked.
-for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_wx1!") do (endlocal & exit /b)
-for /f "eol=0 delims=0123456789.:" %%c in ("!_wx3!") do (endlocal & exit /b)
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_wx1!a") do (endlocal & exit /b)
+:: The address: digits, dots and a colon, with an IP before it (adb 37 leaves it out when the phone
+:: has no IPv4) and a port after it.
+for /f "eol=0 delims=0123456789.:" %%c in ("!_wx3!0") do (endlocal & exit /b)
 if "!_wx3:~0,8!"=="0.0.0.0:" (endlocal & exit /b)
+if "!_wx3:~0,1!"==":" (endlocal & exit /b)
+if "!_wx3:~-1!"==":" (endlocal & exit /b)
 if "!_wx3::=!"=="!_wx3!" (endlocal & exit /b)
->>"!DCX_TMP!\mdns_ok.txt" echo !_wx1! !_wx3!
+>>"!DCX_TMP!\mdns_ok.txt" echo !_wxl! !_wx1! !_wx3!
 endlocal
 exit /b
 
-:_wa_put
-:: %1 = a checked instance, %2 = its ip:port. adb lists a phone once per network adapter: keep one.
-if defined _waS_%~1 exit /b
-set "_waS_%~1=1"
-set /a _wan+=1
-set "_wai[!_wan!]=%~1"
-set "_wap[!_wan!]=%~2"
-set "_wal[!_wan!]="
-if exist "!PROFDIR!\wifi_phones.txt" for /f "usebackq tokens=1,* delims=~" %%a in ("!PROFDIR!\wifi_phones.txt") do if "%%a"=="%~1" set "_wal[!_wan!]=%%b"
+:_wh_dtake
+:: _wx1.._wx3 = one line of adb devices, delayed expansion off. Writes to devs_ok.txt: "N <name>
+:: <state> <serial>" for a connection adb made by the phone's network name; "D <name> <state>
+:: <rest>" for one under a name the phone announced twice (adb lists "name (2)._adb-tls-connect._tcp",
+:: which holds a space, so it is never a target); "I <ip:port> <state>"; "S <serial> <state>" for USB;
+:: and "U" for a line with a state but a serial DCX cannot read.
+setlocal EnableDelayedExpansion
+set "_wxk=S"
+:: Read without a TAB to split at (_adbtok), the twice-announced name splits at its space, and any
+:: other serial holding a space leaves more words than serial and state.
+if "!_wx2:~0,1!"=="(" set "_wxk=D" & set "_wxp=!_wx2!" & set "_wx2=!_wx3!" & set "_wx3="
+if defined _wx3 goto _wh_dtake_u
+if not defined _wx2 (endlocal & exit /b)
+set "_wxok="
+for %%s in (device offline unauthorized authorizing connecting bootloader recovery rescue sideload host detached) do if "!_wx2!"=="%%s" set "_wxok=1"
+if not defined _wxok (endlocal & exit /b)
+if not defined _wx1 goto _wh_dtake_u
+if not "!_wx1:~90!"=="" goto _wh_dtake_u
+if not "!_wx1: =!"=="!_wx1!" goto _wh_dtake_sp
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-" %%c in ("!_wx1!a") do goto _wh_dtake_u
+if "!_wxk!"=="D" goto _wh_dtake_d
+set "_wxg="
+if "!_wx1:~-22!"=="._adb-tls-connect._tcp" set "_wxg=!_wx1:~0,-22!"
+if "!_wx1:~-23!"=="._adb-tls-connect._tcp." set "_wxg=!_wx1:~0,-23!"
+if defined _wxg goto _wh_dtake_n
+if not "!_wx1::=!"=="!_wx1!" set "_wxk=I"
+>>"!DCX_TMP!\devs_ok.txt" echo !_wxk! !_wx1! !_wx2!
+endlocal
 exit /b
 
-:_wa_rows
-:: Prints the list _wa_scan filled: number, the saved name if any, ip:port, instance.
-for /l %%i in (1,1,!_wan!) do (
-    if defined _wal[%%i] echo     %g%[%w%%%i%g%]%w% !_wal[%%i]!   !_wap[%%i]!   ^(!_wai[%%i]!^)
-    if not defined _wal[%%i] echo     %g%[%w%%%i%g%]%w% !_wap[%%i]!   !_wai[%%i]!
+:_wh_dtake_n
+if not "!_wxg::=!"=="!_wxg!" goto _wh_dtake_u
+if not "!_wxg:~64!"=="" goto _wh_dtake_u
+>>"!DCX_TMP!\devs_ok.txt" echo N !_wxg! !_wx2! !_wx1!
+endlocal
+exit /b
+
+:_wh_dtake_sp
+:: A serial holding a space, read whole: only <name> (<digit>)._adb-tls-connect._tcp is kept. Its
+:: characters are checked before it is split, so the split copies no ! into a set.
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-() " %%c in ("!_wx1!a") do goto _wh_dtake_u
+set "_wxp=" & set "_wxr="
+for /f "tokens=1-3" %%p in ("!_wx1!") do set "_wx1=%%p" & set "_wxp=%%q" & set "_wxr=%%r"
+if defined _wxr goto _wh_dtake_u
+if not defined _wxp goto _wh_dtake_u
+
+:_wh_dtake_d
+:: The name: letters, digits and ._- only. The rest must read (<digit>)._adb-tls-connect._tcp, one
+:: trailing dot allowed.
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_wx1!a") do goto _wh_dtake_u
+set "_wxq=!_wxp!"
+if "!_wxq:~-1!"=="." set "_wxq=!_wxq:~0,-1!"
+if not "!_wxq:~3!"=="._adb-tls-connect._tcp" goto _wh_dtake_u
+if not "!_wxq:~2,1!"==")" goto _wh_dtake_u
+for /f "eol=0 delims=0123456789" %%c in ("!_wxq:~1,1!") do goto _wh_dtake_u
+if not "!_wx1::=!"=="!_wx1!" goto _wh_dtake_u
+if not "!_wx1:~64!"=="" goto _wh_dtake_u
+>>"!DCX_TMP!\devs_ok.txt" echo D !_wx1! !_wx2! !_wxp!
+endlocal
+exit /b
+
+:_wh_dtake_u
+>>"!DCX_TMP!\devs_ok.txt" echo U
+endlocal
+exit /b
+
+:_wh_lread
+:: adb devices -l, a line at a time into _wh_ltake. A phone's adb writes the model there and can make
+:: the line long, so: a called routine, run with >nul, and a harmless first line the body reads (see
+:: _wh_routes) - a line too long for set is then skipped instead of ending the loop.
+for /f "tokens=1,*" %%a in ('echo ::^& adb devices -l ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wx1=%%a"
+    set "_wx2=%%b"
+    call :_wh_ltake
+    endlocal
 )
 exit /b
 
-:_wa_pick
-:: WIP = what was typed. A list number becomes that entry's ip:port, and _wainst its instance.
-set "_wan2=!WIP!"
-for /f "eol=0 delims=0123456789" %%c in ("!_wan2!") do exit /b
-if "!_wan2:~0,1!"=="0" exit /b
-if not defined _wap[!_wan2!] exit /b
-for /f "delims=" %%k in ("!_wan2!") do (
-    set "WIP=!_wap[%%k]!"
-    set "_wainst=!_wai[%%k]!"
+:_wh_ltake
+:: _wx1 = a serial, _wx2 = the rest of its adb devices -l line, delayed expansion off. Writes
+:: "<serial>~<model>" to devl_ok.txt; adb has already turned the model's other characters into _.
+setlocal EnableDelayedExpansion
+if not defined _wx1 (endlocal & exit /b)
+if not defined _wx2 (endlocal & exit /b)
+if not "!_wx1:~90!"=="" (endlocal & exit /b)
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._:-" %%c in ("!_wx1!a") do (endlocal & exit /b)
+set "_wxm=!_wx2:* model:=!"
+if "!_wxm!"=="!_wx2!" (endlocal & exit /b)
+:: The word after model:, taken with delayed expansion off, so a ! in it stays a !.
+for /f "tokens=1" %%m in ("!_wxm!") do (
+    setlocal DisableDelayedExpansion
+    set "_wxm=%%m"
+    call :_wh_ltake_m
+    endlocal
 )
+endlocal
+exit /b
+
+:_wh_ltake_m
+:: _wx1 = a checked serial, _wxm = the model word adb listed for it, delayed expansion off.
+setlocal EnableDelayedExpansion
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_" %%c in ("!_wxm!a") do (endlocal & exit /b)
+>>"!DCX_TMP!\devl_ok.txt" echo !_wx1!~!_wxm:~0,40!
+endlocal
+exit /b
+
+:_wh_addp
+:: _whx = a pairing dialog's name, _why its ip:port. It joins the phone of that name, else the one
+:: whose name starts the same (adb-<serial>-) at the same IP - the two names can differ - else it is
+:: a phone of its own.
+set "_whj="
+if defined _whKg_!_whx! for /f "delims=" %%x in ("!_whx!") do set "_whj=!_whKg_%%x!"
+if not defined _whj call :_wh_samephone
+if defined _whj goto _wh_addp_j
+if !_whk! LSS 30 goto _wh_addp_new
+if not defined _whKx_!_whx! set /a _whmore+=1
+set "_whKx_!_whx!=1"
+exit /b
+
+:_wh_addp_new
+set /a _whk+=1
+set "_whj=!_whk!"
+set "_whKg_!_whx!=!_whk!"
+set "_whG[!_whk!]=!_whx!"
+
+:_wh_addp_j
+for /f %%j in ("!_whj!") do if not defined _whP[%%j] set "_whP[%%j]=!_why!"
+exit /b
+
+:_wh_samephone
+:: _whx and _why = a name and an ip:port. _whj = the phone with a connect port at that IP whose
+:: name starts with the same adb-<serial>- part, else empty.
+set "_whj="
+set "_whpx=!_whx:~0,-6!"
+if not "!_whpx:~0,4!"=="adb-" exit /b
+if not "!_whpx:~-1!"=="-" exit /b
+for /f "delims=:" %%i in ("!_why!") do set "_whip=%%i"
+for /l %%k in (1,1,!_whk!) do if not defined _whj if defined _whC[%%k] (
+    set "_whpy=!_whG[%%k]!"
+    if "!_whpy:~0,-6!"=="!_whpx!" for /f "delims=:" %%i in ("!_whC[%%k]!") do if "%%i"=="!_whip!" set "_whj=%%k"
+)
+exit /b
+
+:_wh_adda
+:: _whx = an adb tcpip announcement's name (adb-<serial>; adb's full name from Android 17 on), _why
+:: its ip:port. It marks the phone of that name, or of that serial at the same IP, as reachable by
+:: adb tcpip; else it is a phone of its own, shown as on 5555.
+set "_whj="
+if defined _whKg_!_whx! for /f "delims=" %%x in ("!_whx!") do set "_whj=!_whKg_%%x!"
+if defined _whj goto _wh_adda_j
+for /f "delims=:" %%i in ("!_why!") do set "_whip=%%i"
+for /l %%k in (1,1,!_whk!) do if not defined _whj if defined _whG[%%k] (
+    set "_whpy=!_whG[%%k]!"
+    if "!_whpy:~0,-7!"=="!_whx!" (
+        if defined _whC[%%k] for /f "delims=:" %%i in ("!_whC[%%k]!") do if "%%i"=="!_whip!" set "_whj=%%k"
+        if defined _whP[%%k] for /f "delims=:" %%i in ("!_whP[%%k]!") do if "%%i"=="!_whip!" set "_whj=%%k"
+    )
+)
+if defined _whj goto _wh_adda_j
+set "_why2=!_why::=_!"
+if defined _whKi_!_why2! for /f "delims=" %%x in ("!_why2!") do set "_whj=!_whKi_%%x!"
+if defined _whj goto _wh_adda_j
+if !_whk! LSS 30 goto _wh_adda_new
+if not defined _whKx_!_whx! set /a _whmore+=1
+set "_whKx_!_whx!=1"
+exit /b
+
+:_wh_adda_new
+set /a _whk+=1
+set "_whj=!_whk!"
+if "!_whx:~0,4!"=="adb-" set "_whN0[!_whk!]=!_whx:~4!"
+if "!_whx:~0,4!"=="adb-" set "_whSp_!_whx:~4!=1"
+
+:_wh_adda_j
+for /f %%j in ("!_whj!") do if not defined _whA[%%j] set "_whA[%%j]=!_why!"
+set "_whx=!_why::=_!"
+if not defined _whKi_!_whx! set "_whKi_!_whx!=!_whj!"
+exit /b
+
+:_wh_addn
+:: A connection adb made by the phone's network name _whx: it joins the phone of that name.
+set "_whj="
+if defined _whKg_!_whx! for /f "delims=" %%x in ("!_whx!") do set "_whj=!_whKg_%%x!"
+if defined _whj goto _wh_att
+set /a _whk+=1
+set "_whj=!_whk!"
+set "_whKg_!_whx!=!_whk!"
+set "_whG[!_whk!]=!_whx!"
+goto _wh_att
+
+:_wh_addi
+:: A connection by ip:port _whx: it joins the phone announced at that address, else it is a phone
+:: of its own. One that T put on Wi-Fi is marked adb tcpip and named.
+set "_why=!_whx::=_!"
+set "_whj="
+if defined _whKi_!_why! for /f "delims=" %%x in ("!_why!") do set "_whj=!_whKi_%%x!"
+if defined _whj goto _wh_addi_t
+set /a _whk+=1
+set "_whj=!_whk!"
+set "_whKi_!_why!=!_whk!"
+
+:_wh_addi_t
+if defined _wser_!_why! for /f "delims=" %%x in ("!_why!") do for /f %%j in ("!_whj!") do (
+    set "_whcz[%%j]=1"
+    if not defined _whN0[%%j] set "_whN0[%%j]=!_wser_%%x!"
+)
+goto _wh_att
+
+:_wh_adds
+:: A USB device, or an emulator: a phone of its own.
+set /a _whk+=1
+set "_whj=!_whk!"
+set "_whU[!_whk!]=1"
+set "_whSp_!_whx!=1"
+goto _wh_att
+
+:_wh_att
+:: Connection _whsr in state _whst (_whdup 1: it holds a space) joins phone _whj. Its best one is
+:: kept as _whS and _whT - device, then connecting or authorizing, unauthorized, offline, the rest -
+:: and one more in _whS2, so disconnecting the phone drops both.
+set "_whrk=1"
+if "!_whst!"=="offline" set "_whrk=2"
+if "!_whst!"=="unauthorized" set "_whrk=3"
+if "!_whst!"=="authorizing" set "_whrk=4"
+if "!_whst!"=="connecting" set "_whrk=4"
+if "!_whst!"=="device" set "_whrk=5"
+for /f %%j in ("!_whj!") do (
+    if not defined _whS[%%j] goto _wh_att_set
+    if !_whrk! GTR !_whbest[%%j]! goto _wh_att_up
+    if not defined _whS2[%%j] set "_whS2[%%j]=!_whsr!"
+)
+exit /b
+
+:_wh_att_up
+for /f %%j in ("!_whj!") do set "_whS2[%%j]=!_whS[%%j]!"
+
+:_wh_att_set
+for /f %%j in ("!_whj!") do (
+    set "_whS[%%j]=!_whsr!"
+    set "_whT[%%j]=!_whst!"
+    set "_whbest[%%j]=!_whrk!"
+    set "_whD[%%j]=!_whdup!"
+)
+exit /b
+
+:_wh_saved
+:: One line of wifi_phones.txt: _whx = an adb name, _why the model DCX saved for it. A listed phone
+:: gets that name and counts as paired - DCX connected it over Wireless debugging, so it trusted
+:: this PC; a phone not listed is kept for the not seen now line.
+if not defined _whx exit /b
+if not defined _why exit /b
+if not "!_whx:~64!"=="" exit /b
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_whx!a") do exit /b
+set "_whj="
+if defined _whKg_!_whx! for /f "delims=" %%x in ("!_whx!") do set "_whj=!_whKg_%%x!"
+if defined _whj for /f %%j in ("!_whj!") do (
+    if "!_whG[%%j]!"=="!_whx!" set "_whL[%%j]=!_why!" & set "_whV[%%j]=1"
+    exit /b
+)
+set "_whpy="
+if "!_whx:~0,4!"=="adb-" set "_whpy=!_whx:~4,-7!"
+if defined _whpy if defined _whSp_!_whpy! exit /b
+set /a _whon+=1
+set "_whO[!_whon!]=!_why!"
+exit /b
+
+:_wh_phone
+:: Phone %1: its name; whether it is paired; its state group _whcl (the draw order), status word,
+:: colour and address; and what its number does: _whac, and _whtx with # for its row number.
+set "_whfG=!_whG[%~1]!"
+set "_whfC=!_whC[%~1]!"
+set "_whfP=!_whP[%~1]!"
+set "_whfA=!_whA[%~1]!"
+set "_whfS=!_whS[%~1]!"
+set "_whfT=!_whT[%~1]!"
+set "_whfS2=!_whS2[%~1]!"
+:: The name: the model adb lists, the one DCX saved, the serial in adb's name, the address.
+set "_whfN="
+if defined _whfS if "!_whfS: =!"=="!_whfS!" for /f "delims=" %%s in ("!_whfS::=_!") do if defined _whMd_%%s set "_whfN=!_whMd_%%s:_= !"
+if not defined _whfN if defined _whfS2 if "!_whfS2: =!"=="!_whfS2!" for /f "delims=" %%s in ("!_whfS2::=_!") do if defined _whMd_%%s set "_whfN=!_whMd_%%s:_= !"
+if not defined _whfN if defined _whL[%~1] set "_whfN=!_whL[%~1]!"
+if not defined _whfN if defined _whN0[%~1] set "_whfN=!_whN0[%~1]!"
+if not defined _whfN if "!_whfG:~0,4!"=="adb-" set "_whfN=!_whfG:~4,-7!"
+if not defined _whfN set "_whfN=!_whfS!"
+if not defined _whfN set "_whfN=!_whfC!"
+if not defined _whfN set "_whfN=!_whfP!!_whfA!"
+set "_whnm[%~1]=!_whfN:~0,20!"
+:: Paired: DCX connected it before, or adb's own pairing list holds its name - the list adb's
+:: automatic connection checks. A plain search: the file is binary, one name per entry.
+set "_whfK="
+if defined _whV[%~1] set "_whfK=1"
+if defined _whfG if not defined _whfK if exist "!ADBKH!" call :_wh_known
+set "_whKp[%~1]=!_whfK!"
+:: Refused this PC this session: adb's pairing list never forgets, so only this tells.
+set "_whfL="
+if defined _whfG if defined _wtl_!_whfG! set "_whfL=1"
+if defined ANDROID_SERIAL if "!_whfS!"=="!ANDROID_SERIAL!" set "_whin[%~1]=1"
+if defined ANDROID_SERIAL if defined _whfS2 if "!_whfS2!"=="!ANDROID_SERIAL!" set "_whin[%~1]=1"
+:: The address a Wi-Fi row shows: its connection's ip:port, else its connect or adb tcpip port.
+set "_whqub=USB cable"
+set "_whqia=!_whfC!"
+if not defined _whqia set "_whqia=!_whfA!"
+if not defined _whqia set "_whqia=(by name)"
+if defined _whfS if not defined _whD[%~1] if not "!_whfS::=!"=="!_whfS!" if "!_whfS:._adb=!"=="!_whfS!" set "_whqia=!_whfS!"
+:: adb tcpip or Wireless debugging: decides whether U can work.
+set "_whqz=1"
+if defined _whfS if not "!_whfS:._adb-tls-connect=!"=="!_whfS!" set "_whqz="
+if defined _whfC if "!_whfS!"=="!_whfC!" set "_whqz="
+if defined _whfA set "_whqz=1"
+if defined _whcz[%~1] set "_whqz=1"
+if defined _whfS if "!_whfS:~-5!"==":5555" set "_whqz=1"
+:: The row offers U only where adb tcpip is known: port 5555, its announcement, or T.
+set "_whqlab="
+if defined _whfA set "_whqlab=1"
+if defined _whcz[%~1] set "_whqlab=1"
+if defined _whfS if "!_whfS:~-5!"==":5555" set "_whqlab=1"
+set "_whcz[%~1]=!_whqz!"
+if defined _whfT goto _wh_phone_t
+if defined _whfC goto _wh_phone_c
+if defined _whfP goto _wh_phone_p
+if not defined _whfA exit /b
+call :_wh_cls 7 "on 5555" d _whfA CONNIP "connect (no pairing)"
+goto _wh_phone_set
+
+:_wh_phone_c
+:: Wireless debugging on, not connected: refused this PC this session, paired, or new.
+if defined _whfL if defined _whfP (call :_wh_cls 4 "pair again" y _whfP PAIR "pair: type # and the code" & goto _wh_phone_set)
+if defined _whfL (call :_wh_cls 4 "pair again" y _whfC GUIDE2 "pair again (guided)" & goto _wh_phone_set)
+if defined _whfK if defined _whfP (call :_wh_cls 3 paired d _whfC CONNC "connect, or # and the code" & goto _wh_phone_set)
+if defined _whfK (call :_wh_cls 3 paired d _whfC CONN connect & goto _wh_phone_set)
+if defined _whfP (call :_wh_cls 5 "NEW + code" gold _whfP PAIR "pair: type # and the code" & goto _wh_phone_set)
+call :_wh_cls 6 NEW gold _whfC GUIDE "connect, else pair (guided)"
+goto _wh_phone_set
+
+:_wh_phone_p
+:: Only its pairing dialog is seen.
+if defined _whfL (call :_wh_cls 4 "pair again" y _whfP PAIR "pair: type # and the code" & goto _wh_phone_set)
+if defined _whfK (call :_wh_cls 3 paired d _whfP PAIR "pair: type # and the code" & goto _wh_phone_set)
+call :_wh_cls 5 "NEW + code" gold _whfP PAIR "pair: type # and the code"
+goto _wh_phone_set
+
+:_wh_phone_t
+if "!_whfT!"=="device" goto _wh_phone_dev
+if "!_whfT!"=="offline" goto _wh_phone_off
+if "!_whfT!"=="unauthorized" goto _wh_phone_auth
+if "!_whfT!"=="authorizing" goto _wh_phone_auth
+if "!_whfT!"=="connecting" (call :_wh_cls 10 connecting y _whqia LOOK "look again" & goto _wh_phone_set)
+call :_wh_cls 11 "!_whfT!" r _whqia NONE "not usable here"
+goto _wh_phone_set
+
+:_wh_phone_dev
+if not defined _whU[%~1] goto _wh_phone_wifi
+if "!_whfS:~0,9!"=="emulator-" (call :_wh_cls 2 emulator b _whqub USE "use it" & goto _wh_phone_set)
+call :_wh_cls 2 USB b _whqub USE "use it   or T# = cable to Wi-Fi"
+goto _wh_phone_set
+
+:_wh_phone_wifi
+if defined _whqlab (call :_wh_cls 1 connected g _whqia USE "use it   or U# = back to cable" & goto _wh_phone_set)
+call :_wh_cls 1 connected g _whqia USE "use it   or D# = disconnect"
+goto _wh_phone_set
+
+:_wh_phone_off
+if defined _whU[%~1] (call :_wh_cls 8 offline r _whqub NONE "replug the cable, then R" & goto _wh_phone_set)
+call :_wh_cls 8 offline r _whqia RECON reconnect
+goto _wh_phone_set
+
+:_wh_phone_auth
+if defined _whU[%~1] (call :_wh_cls 9 "allow USB?" r _whqub AUTH "tap Allow on the phone" & goto _wh_phone_set)
+call :_wh_cls 9 "allow USB?" r _whqia AUTH "tap Allow on the phone"
+
+:_wh_phone_set
+set "_whcl[%~1]=!_whqcl!"
+set "_whw[%~1]=!_whqw!"
+set "_whco[%~1]=!_whqc!"
+set "_whad[%~1]=!_whqa!"
+set "_whac[%~1]=!_whqac!"
+set "_whtx[%~1]=!_whqx!"
+exit /b
+
+:_wh_known
+:: _whfK = 1 when adb's pairing list holds the name _whfG whole - the test adb's own automatic
+:: connection makes. Each entry in that binary file is 0A <len+2> 0A <len> <name>, and 0A ends a
+:: line for findstr, so the line findstr finds is one length byte and the name: compared whole, a
+:: name that is only part of a longer one does not count. Read with delayed expansion off, after a
+:: harmless first line (see _wh_routes).
+for /f delims^=^ eol^= %%l in ('echo ::^& ^(findstr /L /C:"%%_whfG%%" ^<"%%ADBKH%%"^) 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_whkl=%%l"
+    setlocal EnableDelayedExpansion
+    if "!_whkl:~1!"=="!_whfG!" (endlocal & endlocal & set "_whfK=1") else (endlocal & endlocal)
+)
+exit /b
+
+:_wh_cls
+:: Sets the state group %1, status word %2, colour (NAME of a colour variable) %3, address (NAME of
+:: a variable) %4, action %5 and its text %6.
+set "_whqcl=%~1"
+set "_whqw=%~2"
+set "_whqc=!%~3!"
+set "_whqa=!%~4!"
+set "_whqac=%~5"
+set "_whqx=%~6"
+exit /b
+
+:_wh_row
+if !_whn! GEQ 9 (set /a _whmore+=1 & exit /b)
+set /a _whn+=1
+set "_whr[!_whn!]=%~1"
+set "_whrw[%~1]=!_whn!"
+exit /b
+
+:_adbtok
+:: Sets ADBTOK, the for /f options that read a line of adb devices. adb puts a TAB between a serial
+:: and its state, and a serial can hold spaces - "(no serial number)", or a name a phone announced
+:: twice - so the split is at the TAB, which forfiles makes from 0x09. Without one, the default split
+:: at spaces and TABs is used, and such a serial reads as more than two words. Three tokens either
+:: way, so %%c is a variable in every loop that reads one: a token not asked for is no variable.
+set "ADBTOK=tokens=1-3"
+set "_tab="
+for /f "delims=" %%t in ('forfiles /p "%SystemRoot%\System32" /m cmd.exe /c "cmd /c echo(0x09" 2^>nul') do set "_tab=%%t"
+if defined _tab if "!_tab:~1!"=="" set "ADBTOK=tokens=1-3 delims=!_tab!"
 exit /b
 
 :_wa_guid
 :: _wax = the text between [ and ] of adb pair's answer, guid=adb-<serial>-<id>. Sets _waguid.
+:: Each check appends an allowed character: for /f drops one trailing CR, which would pass unseen.
 if not defined _wax exit /b
 if not "!_wax:~0,5!"=="guid=" exit /b
 set "_wax=!_wax:~5!"
 if not defined _wax exit /b
 if not "!_wax:~64!"=="" exit /b
-for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_wax!") do exit /b
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_wax!a") do exit /b
 set "_waguid=!_wax!"
 exit /b
 
 :_wa_isconn
 :: Arg 1 = NAME of a variable holding an instance. _waconn = the serial adb lists it under in
-:: state device (the name form adb uses when it connects by itself), empty when not connected.
+:: state device - the name form adb uses when it connects by itself, one trailing dot from the
+:: Bonjour backend - empty when not connected. Case counts: the name ends in random letters. Lines
+:: are read with delayed expansion off, as in _wh_state. No name, no match.
 set "_waconn="
-for /f "skip=1 tokens=1,2" %%a in ('adb devices ^<nul 2^>nul') do if "%%b"=="device" if /i "%%a"=="!%~1!._adb-tls-connect._tcp" set "_waconn=%%a"
+if not defined %~1 exit /b
+type nul >"!DCX_TMP!\isconn.txt"
+for /f "skip=1 %ADBTOK%" %%a in ('adb devices ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wsx=%%a"
+    set "_wsy=%%b"
+    setlocal EnableDelayedExpansion
+    if "!_wsy!"=="device" (
+        if "!_wsx!"=="!%~1!._adb-tls-connect._tcp" >"!DCX_TMP!\isconn.txt" echo !_wsx!
+        if "!_wsx!"=="!%~1!._adb-tls-connect._tcp." >"!DCX_TMP!\isconn.txt" echo !_wsx!
+    )
+    endlocal
+    endlocal
+)
+set /p _waconn=<"!DCX_TMP!\isconn.txt"
+exit /b
+
+:_wa_dupseen
+:: errorlevel 0 when adb lists a device whose serial holds a space. Android can announce a phone
+:: twice, and adb then names its connection "<name> (2)._adb-tls-connect._tcp". %%c is the state
+:: only when no TAB could be made (_adbtok).
+set "_wds="
+for /f "skip=1 %ADBTOK%" %%a in ('adb devices ^<nul 2^>nul') do (
+    if "%%b"=="device" for /f "tokens=2" %%s in ("%%a") do set "_wds=1"
+    if "%%c"=="device" set "_wds=1"
+)
+if defined _wds exit /b 0
+exit /b 1
+
+:_wa_dupfix
+:: A phone adb lists only under such a name cannot be DCX's target: DCX hands the target to adb -s
+:: unquoted, and the startup wait and the device picker read adb devices split at spaces. Connect
+:: each one at its ip:port as well, as Wireless ADB does when it is picked there; that connection
+:: is a serial DCX can use. Needs the phone's announcement, which carries the ip:port.
+call :_wh_scan 2
+for /l %%k in (1,1,!_whk!) do if defined _whD[%%k] if "!_whT[%%k]!"=="device" if defined _whC[%%k] call :_wa_dupconn %%k
+exit /b
+
+:_wa_dupconn
+:: Phone %1 of the list: connect its ip:port. adb says already connected when it holds that one.
+set "_wcname=!_whnm[%~1]!" & set "_wcguid=" & set "_wcaddr=!_whC[%~1]!"
+call :_wh_connect
 exit /b
 
 :_wa_save
 :: Arg 1 = NAME of a variable holding an instance, arg 2 = NAME of one holding a serial to read the
-:: model from (optional). Keeps instance~model in wifi_phones.txt, one line per phone, so the lists
+:: model from (optional). Keeps instance~model in wifi_phones.txt, one line per phone, so the hub
 :: can name a phone that was here before. The model is kept only if it is plain text.
 set "_wsi=!%~1!"
 if not defined _wsi exit /b
 set "_wsm="
-if not "%~2"=="" for /f "delims=" %%m in ('adb -s !%~2! shell getprop ro.product.model 2^>nul ^<nul') do set "_wsm=%%m"
-if defined _wsm for /f "delims=" %%m in ("!_wsm!") do set "_wsm=%%m"
-:: The space goes last in delims: in the middle it ends the option, and for /f fails without a check.
-if defined _wsm for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+- " %%c in ("!_wsm!") do set "_wsm="
-if defined _wsm if not "!_wsm:~40!"=="" set "_wsm=!_wsm:~0,40!"
+type nul >"!DCX_TMP!\model_ok.txt"
+if not "%~2"=="" for /f "delims=" %%m in ('echo ::^& adb -s !%~2! shell getprop ro.product.model 2^>nul ^<nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wsm=%%m"
+    call :_wa_model
+    endlocal
+)
+set /p _wsm=<"!DCX_TMP!\model_ok.txt"
 if not defined _wsm exit /b
 if not exist "!PROFDIR!\" md "!PROFDIR!" >nul 2>&1
 set "_wsf=!PROFDIR!\wifi_phones.txt"
-if exist "!_wsf!" findstr /v /b /c:"!_wsi!~" "!_wsf!" >"!_wsf!.tmp" 2>nul
+if exist "!_wsf!" (findstr /v /b /c:"!_wsi!~" <"!_wsf!") >"!_wsf!.tmp" 2>nul
 if exist "!_wsf!" move /y "!_wsf!.tmp" "!_wsf!" >nul 2>&1
 >>"!_wsf!" echo !_wsi!~!_wsm!
 exit /b
 
-:_wa_wifin
-:: _wawn = how many Wi-Fi connections adb lists in state device.
-set "_wawn=0"
-for /f "skip=1 tokens=1,2" %%a in ('adb devices ^<nul 2^>nul') do if "%%b"=="device" (
-    set "_wawx=%%a"
-    call :_wifi_ser _wawx && set /a _wawn+=1
-)
+:_wa_model
+:: _wsm = a line getprop printed, read with delayed expansion off. Kept in model_ok.txt, cut to 40,
+:: only if it is plain text. The space goes last in delims: in the middle it ends the option.
+setlocal EnableDelayedExpansion
+if not defined _wsm (endlocal & exit /b)
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._+- " %%c in ("!_wsm!a") do (endlocal & exit /b)
+>"!DCX_TMP!\model_ok.txt" echo(!_wsm:~0,40!
+endlocal
 exit /b
 
 :_wifi_ser
@@ -3154,91 +6491,108 @@ if not "!_wfs!"=="!_wfs::=!" exit /b 0
 if not "!_wfs!"=="!_wfs:._adb=!" exit /b 0
 exit /b 1
 
-:: _wadb_src - takes one ip route line from _wr and sets WDEVIP to the token after src.
-:: Phone text: read late from a variable, never as call arguments; only digits and dots pass.
-:_wadb_src
-if not defined _wr exit /b
-set "_wt=!_wr:* src =!"
-if "!_wt!"=="!_wr!" exit /b
-if not defined _wt exit /b
-for /f "tokens=1" %%a in ("!_wt!") do set "WDEVIP=%%a"
-if not defined WDEVIP exit /b
-set "_wipbad="
-for /f "eol=0 delims=0123456789." %%c in ("!WDEVIP!") do set "_wipbad=1"
-if defined _wipbad set "WDEVIP="
+:_wh_routes
+:: The phone's ip route lines, each read with delayed expansion off into _wadb_src. A called routine
+:: with a harmless first line: a line too long for set otherwise ends the loop with its setlocal
+:: still open, and only exit /b closes it.
+type nul >"!DCX_TMP!\route_w.txt"
+type nul >"!DCX_TMP!\route_s.txt"
+for /f "delims=" %%l in ('echo ::^& adb -s !_wpS! shell ip route ^<nul 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_wr=%%l"
+    call :_wadb_src
+    endlocal
+)
 exit /b
-
-:wadb_disconnect
-cls
-title Wireless ADB : disconnect
-adb disconnect
-echo Done - all Wi-Fi connections dropped. USB is unaffected.
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
-
-:wadb_usb
-cls
-title Wireless ADB : back to USB
-:: Works only for devices switched with option [3], not Android 11+ wireless debugging. adb usb
-:: exits 0 whenever adbd answered, so the verdict is read from adb devices a few seconds later.
-adb usb <nul >"!DCX_TMP!\usb.txt" 2>&1
-set "_usbrc=!errorlevel!"
-type "!DCX_TMP!\usb.txt" 2>nul
-if not "!_usbrc!"=="0" goto wadb_usb_fail
-echo Waiting for the connections to settle...
-timeout /t 6 /nobreak >nul
-call :_wa_wifin
-if not "!_wawn!"=="0" goto wadb_usb_still
-echo Done - adbd is back on USB and no Wi-Fi connection is left.
-goto wadb_usb_end
-
-:wadb_usb_still
-echo [%y%WARN%w%] adb still lists !_wawn! Wi-Fi connection^(s^). adb usb does not switch off
-echo        Android 11+ Wireless debugging: turn the toggle off on the phone.
-goto wadb_usb_end
-
-:wadb_usb_fail
-echo [%y%WARN%w%] adb usb returned !_usbrc! - nothing was switched ^(adb's answer is above^).
-echo        This works only for devices put on Wi-Fi with option [3] (adb tcpip).
-echo        For Android 11+ Wireless debugging, turn the toggle off on the phone.
-
-:wadb_usb_end
-echo Press Any Button To Go Back
-pause > nul
-goto wirelessadb
+:: _wadb_src - one ip route line in _wr, read with delayed expansion off. The token after src, if it
+:: is an IPv4 address (not 0.x, 127.x or 255.x), goes to route_w.txt for a wlan route or route_s.txt
+:: for any other; the first of each is kept. The token is taken with delayed expansion off too, so
+:: a ! in it stays a !. The file's path is read late, as every DCX_TMP path is.
+:_wadb_src
+setlocal EnableDelayedExpansion
+if not defined _wr (endlocal & exit /b)
+set "_wt=!_wr:* src =!"
+if "!_wt!"=="!_wr!" (endlocal & exit /b)
+set "_wtf=route_s.txt"
+if not "!_wr:wlan=!"=="!_wr!" set "_wtf=route_w.txt"
+for /f "tokens=1" %%a in ("!_wt!") do (
+    setlocal DisableDelayedExpansion
+    set "_wt=%%a"
+    setlocal EnableDelayedExpansion
+    set "_wipbad="
+    for /f "eol=0 delims=0123456789." %%c in ("!_wt!0") do set "_wipbad=1"
+    if not defined _wipbad set "_wtp=!_wt!:5555"
+    if not defined _wipbad call :_wh_ipport _wtp || set "_wipbad=1"
+    if "!_wt:~0,2!"=="0." set "_wipbad=1"
+    if "!_wt:~0,4!"=="127." set "_wipbad=1"
+    if "!_wt:~0,4!"=="255." set "_wipbad=1"
+    if not defined _wipbad for %%z in ("!DCX_TMP!\!_wtf!") do if %%~zz EQU 0 >"!DCX_TMP!\!_wtf!" echo !_wt!
+    endlocal
+    endlocal
+)
+endlocal
+exit /b
 
 :wadb_help
 cls
 title Wireless ADB : help
 call :logo
-echo  %g%Android 11 and newer%w% - Developer options -^> %g%Wireless debugging%w%:
-echo    - Toggle it ON while the phone is on your Wi-Fi.
-echo    - "Pair device with pairing code" shows ip:port + a 6-digit
-echo      code -^> option [1]. One-time per PC; keep the dialog open.
-echo    - The MAIN screen's "IP address and Port" is what option [2]
-echo      wants. That port is random and %y%changes after a reboot or
-echo      re-toggle%w% - grab it fresh each time.
-echo    - Options [1] and [2] list what they find on the network, so you
-echo      can pick a number instead. A phone paired before is named, and
-echo      adb reconnects it by itself when it sees it on the network.
-echo    - Nothing listed? The phone must be awake on the same network, not
-echo      a guest Wi-Fi; a firewall may block the search ^(UDP 5353^); and
-echo      adb only searches adapters that were up when its server started.
+echo  %g%The list%w% shows every phone on USB and on this Wi-Fi, read fresh from adb. Its number:
+echo    %g%connected%w%, %b%USB%w%   use it - DCX goes back to its menu with that phone.
+echo    %d%paired%w%           connect. Paired: adb's pairing list holds it, or DCX connected it before.
+echo    %gold%NEW + code%w%       its pairing dialog is open: type its number, then the 6-digit code.
+echo    %gold%NEW%w%              DCX tries to connect, then waits for its pairing dialog and asks the code.
+echo    %y%pair again%w%       it refused this PC just now - it forgot it, or was reset: pair it again.
+echo    %d%on 5555%w%          adb tcpip mode ^(see T^): connects without pairing.
 echo.
-echo  %g%Android 10 and older%w% (pairing does not exist there):
-echo    - Plug in USB once, use option [3], unplug. Port is fixed 5555.
+echo  %g%Android 11 and newer%w%: Developer options -^> %g%Wireless debugging%w% ON, on this PC's Wi-Fi.
+echo    - Pairing is once per PC: tap "Pair device with pairing code" and keep that dialog open.
+echo      The code alone works at the prompt, and so does a row and the code, like 5 482913.
+echo    - The main Wireless debugging screen shows another ip:port: that one connects. It changes
+echo      after a reboot - the list reads it fresh each time.
+echo    - "failed to connect to" from a phone means it does not trust this PC: pair it.
+echo    - Not in the list? It must be awake on the same network, not a guest Wi-Fi; a firewall may
+echo      block the search ^(UDP 5353^); adb 35.0.2 to 36 ^(DCX ships 35.0.2^) only sees the network
+echo      adapters that were up when its server started. Then type the main screen's ip:port to
+echo      connect, or the dialog's ip:port and code to pair, like 192.168.1.5:37000 482913.
+echo    - Q draws a QR code for "Pair device with QR code". %y%It may not work while a VPN is connected%w%
+echo      %y%or in a virtual machine%w%: disconnect the VPN, or press I there and type the phone's IP.
 echo.
-echo  %g%Huawei EMUI / HarmonyOS%w%: same place in Developer options; some
-echo    builds hide the pairing dialog - option [3] over USB works too.
+echo  %g%Android 10 and older%w%, or a Huawei build that hides the pairing dialog: plug in USB, press T.
 echo.
-echo  %y%Security note:%w% while wireless debugging is on, any PC paired
-echo  with the phone on the same network can run adb commands. Turn it
-echo  off when you're done.
+echo  %y%Security note:%w% while Wireless debugging is on, any PC paired with the phone on the same
+echo  network can run adb commands on it. Turn it off when you're done.
+echo.
+echo    [L] adb's raw lists    [B] Back
+:: Ctrl+C makes choice return 0, so not errorlevel 1 goes where B goes.
+choice /c:LB /n >nul
+if errorlevel 2 goto _wh_after
+if not errorlevel 1 goto _wh_after
+
+:_wh_raw
+:: What adb itself reports, for when the list looks wrong. Read only.
+cls
+title Wireless ADB : adb's raw lists
+echo  adb version:
+adb version <nul 2>&1
+echo.
+echo  adb mdns check:
+adb mdns check <nul 2>&1
+echo.
+echo  adb devices -l:
+adb devices -l <nul 2>&1
+echo  adb mdns services:
+adb mdns services <nul 2>&1
+if exist "!ADBKH!" (echo  adb's pairing list: !ADBKH!) else echo  adb's pairing list: none yet - no phone was paired on this Windows account.
+set "_wix=0"
+if exist "!PROFDIR!\wifi_phones.txt" for /f "usebackq delims=" %%a in ("!PROFDIR!\wifi_phones.txt") do set /a _wix+=1
+echo  Phones DCX saved ^(wifi_phones.txt^): !_wix!
+if defined ADB_MDNS echo  ADB_MDNS=!ADB_MDNS!
+if defined ADB_MDNS_AUTO_CONNECT echo  ADB_MDNS_AUTO_CONNECT=!ADB_MDNS_AUTO_CONNECT!
 echo.
 echo Press Any Button To Go Back
 pause > nul
-goto wirelessadb
+goto _wh_after
 
 :check
 cls
@@ -3267,24 +6621,24 @@ set "TS=%TS: =_%"
 set "REPORT=!TEMP!\dcx_report_%TS%.txt"
 (
     echo ===========================================================
-    echo  DCX Device Diagnostic Report - %date% %time%
+    echo  DCX Device Diagnostic Report - !date! !time!
     echo ===========================================================
     echo.
     echo    [1/6] hardware and software... 1>CON
     echo [Hardware]
-    for /f "delims=" %%i in ('adb shell getprop ro.product.manufacturer 2^>nul ^<nul') do echo   Manufacturer        : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.product.model 2^>nul ^<nul')        do echo   Model               : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.product.device 2^>nul ^<nul')       do echo   Device codename     : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.product.cpu.abi 2^>nul ^<nul')      do echo   CPU ABI             : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.hardware 2^>nul ^<nul')             do echo   SoC platform        : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.board.platform 2^>nul ^<nul')       do echo   Board platform      : %%i
+    call :_ck_prop ro.product.manufacturer "Manufacturer        "
+    call :_ck_prop ro.product.model "Model               "
+    call :_ck_prop ro.product.device "Device codename     "
+    call :_ck_prop ro.product.cpu.abi "CPU ABI             "
+    call :_ck_prop ro.hardware "SoC platform        "
+    call :_ck_prop ro.board.platform "Board platform      "
     echo.
     echo [Software]
-    for /f "delims=" %%i in ('adb shell getprop ro.build.version.release 2^>nul ^<nul')        do echo   Android version     : %%i
+    call :_ck_prop ro.build.version.release "Android version     "
     echo   API level           : %SDK%
-    for /f "delims=" %%i in ('adb shell getprop ro.build.version.security_patch 2^>nul ^<nul') do echo   Security patch      : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.build.version.incremental 2^>nul ^<nul')    do echo   Build incremental   : %%i
-    for /f "delims=" %%i in ('adb shell getprop ro.build.type 2^>nul ^<nul')                   do echo   Build type          : %%i
+    call :_ck_prop ro.build.version.security_patch "Security patch      "
+    call :_ck_prop ro.build.version.incremental "Build incremental   "
+    call :_ck_prop ro.build.type "Build type          "
     echo.
     echo    [2/6] memory and storage... 1>CON
     echo [Memory]
@@ -3318,10 +6672,10 @@ set "REPORT=!TEMP!\dcx_report_%TS%.txt"
     for /f "delims=" %%i in ('adb shell wm density 2^>nul ^<nul')                                           do echo   %%i
     echo.
     echo [Graphics renderer - current values]
-    for /f "delims=" %%i in ('adb shell getprop debug.hwui.renderer 2^>nul ^<nul')   do echo   debug.hwui.renderer        : "%%i" ^(skiagl=default, skiavk=Skia Vulkan, empty=auto^)
-    for /f "delims=" %%i in ('adb shell getprop ro.hwui.renderer 2^>nul ^<nul')      do echo   ro.hwui.renderer           : "%%i"
+    call :_ck_prop debug.hwui.renderer "debug.hwui.renderer        " "skiagl = OpenGL, skiavk = Skia Vulkan, not set = this build's default"
+    call :_ck_prop ro.hwui.renderer "ro.hwui.renderer           "
     for /f "delims=" %%i in ('adb shell settings get global angle_gl_driver_all_angle 2^>nul ^<nul') do echo   angle_gl_driver_all_angle  : %%i ^(1=force ANGLE for all GLES apps, 0/null=off^)
-    for /f "delims=" %%i in ('adb shell getprop persist.log.tag 2^>nul ^<nul')       do echo   persist.log.tag            : "%%i" ^(a bare S silences all logs - and crash logs^)
+    call :_ck_prop persist.log.tag "persist.log.tag            " "a bare S silences all logs - and crash logs"
     echo.
     echo    [4/6] animation, refresh and saver keys... 1>CON
     echo [Animation / Refresh - current values]
@@ -3388,7 +6742,9 @@ echo.
 :check_menu_ask
 :: Re-ask in place without redrawing: the console hands set /p a phantom empty line after the
 :: probes, and redraws would stack copies of the menu. 0 and Q also mean Back.
+if defined _AN call :_anim_go
 set "ck=" & set /p ck="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin ck || goto dcx_noinput
 if not defined ck goto check_menu_ask
 if "!ck!"=="1" goto check_open
@@ -3422,7 +6778,7 @@ echo  %b%[%w%3%b%]%w% Back
 set "ckd=" & set /p ckd="Choose An Option >> "
 call :_noin ckd || goto dcx_noinput
 if "!ckd!"=="1" (start "" notepad "!DIFFOUT!" & goto check_menu)
-if "!ckd!"=="2" (cls & title Report diff  -  SPACE=next page   Q=quit back to menu & more "!DIFFOUT!" & pause >nul & goto check_menu)
+if "!ckd!"=="2" (cls & title Report diff  -  SPACE=next page   Q=quit back to menu & more "!DIFFOUT!" & echo. & echo Press Any Button To Go Back & pause >nul & goto check_menu)
 goto check_menu
 
 :check_diff_none
@@ -3485,6 +6841,20 @@ echo Press Any Button To Go Back
 pause > nul
 goto menu
 
+:_ck_prop
+:: %1 = a property, %2 = its label padded to the report's column, %3 = an optional note. getprop
+:: answers an unset property with an empty line, which for /f skips: that prints (not set), and a
+:: phone that did not answer prints (no answer), so a missing line always means "not covered".
+set "_ckp="
+adb shell getprop %~1 <nul >"!DCX_TMP!\ckprop.txt" 2>nul
+if errorlevel 1 (echo   %~2: ^(no answer^)& exit /b)
+set /p _ckp=<"!DCX_TMP!\ckprop.txt"
+if defined _ckp for /f "delims=" %%a in ("!_ckp!") do set "_ckp=%%a"
+if not defined _ckp set "_ckp=(not set)"
+if "%~3"=="" echo   %~2: !_ckp!
+if not "%~3"=="" echo   %~2: !_ckp!  ^(%~3^)
+exit /b
+
 :_ck_mem
 :: /proc/meminfo in MB, one adb call: _ckMT _ckMA _ckMF _ckMB _ckMC _ckST _ckSF (empty if missing).
 setlocal DisableDelayedExpansion
@@ -3535,7 +6905,9 @@ echo.
 echo.
 echo %b%[%w%1%b%]%w% Run Auto Setup
 echo %b%[%w%2%b%]%w% Go Back
+if defined _AN call :_anim_go
 set "kb=" & set /p kb="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin kb || goto dcx_noinput
 if "!kb!"=="1" goto setupautorun
 if "!kb!"=="2" goto menu
@@ -3609,15 +6981,12 @@ goto menu
 :Optimize
 cls
 title Optimize Android
-mode 100,37
+if not defined DCX_NOMODE mode 100,37
 call :logo
 echo          ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 call :_uptime
 if defined _upt echo           [%g%+%w%]Uptime: !_upt!
-set "cpucheck=N/A"
-for /f "tokens=2 delims=:" %%i in ('adb shell dumpsys cpuinfo ^<nul 2^>nul ^| findstr /C:"Load:"') do set "cpucheck=%%i"
-for /f "delims=" %%a in ("!cpucheck!") do set "cpucheck=%%a"
-echo           [%g%+%w%]!cpucheck! LOAD
+call :_cpu_line
 echo          ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 echo.
 echo.
@@ -3635,7 +7004,9 @@ echo.
 
 :Optimize_ask
 :: Re-ask without redrawing, so a phantom empty line after the probes does not re-run them.
+if defined _AN call :_anim_go
 set "kb=" & set /p kb="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin kb || goto dcx_noinput
 if not defined kb goto Optimize_ask
 if "!kb!"=="1" goto dexopt
@@ -3665,7 +7036,7 @@ echo                                     %g%[%w%1%g%]%w% everything-profile (rec
 echo                                     %g%[%w%2%g%]%w% everything         (heaviest)
 echo                                     %g%[%w%3%g%]%w% speed              (fast)
 echo                                     %g%[%w%4%g%]%w% speed-profile      (default)
-echo                                     %g%[%w%5%g%]%w% heaviest optimization, will reduce the available storage space
+echo                                     %g%[%w%5%g%]%w% heaviest optimization, uses the most storage space
 echo                                     %g%[%w%6%g%]%w% Back
 set "ca=" & set /p ca="Choose An Option >> "
 call :_noin ca || goto dcx_noinput
@@ -3722,21 +7093,31 @@ call :dexopt_all_mode everything 1
 echo.
 echo [2/3] Compiling layout resources (if supported)...
 :: --compile-layouts must run alone - it rejects -f, -m and --check-prof - and exists only on
-:: Android 10-11, so non-support is detected. Its log goes to this window's own folder.
+:: Android 10-13, so non-support is detected. Its log goes to this window's own folder.
 set "_hclog=!DCX_TMP!\layouts.txt"
 adb shell pm compile -a --compile-layouts <nul > "!_hclog!" 2>&1
 :: Unsupported, failed and done are told apart; a failure keeps the log. pm's text is never
 :: echoed: it is untrusted, and an ampersand in it would run on this PC.
-findstr /I /C:"Unknown option" /C:"Usage:" "!_hclog!" > nul
+(findstr /I /C:"Unknown option" /C:"Usage:" <"!_hclog!") > nul
 if not errorlevel 1 goto _hc_unsupported
-findstr /I /C:"Error:" /C:"Failure" /C:"Exception" "!_hclog!" > nul
+(findstr /I /C:"Error:" /C:"Exception" <"!_hclog!") > nul
 if not errorlevel 1 goto _hc_failed
+:: With -a, pm walks every package and always gets false for privileged ones, then ends with a
+:: Failure line naming them: a partial result, not "nothing compiled".
+(findstr /b /C:"Failure: " <"!_hclog!") > nul
+if not errorlevel 1 goto _hc_partial
 echo   Layout resources compiled.
 goto _hc_done
 
+:_hc_partial
+echo   Layout resources compiled where Android allows it. pm refuses some apps every time
+echo   ^(privileged system apps^) and reports those as a failure; their list is kept at:
+echo   !_hclog!
+goto _hc_kept
+
 :_hc_unsupported
 echo   [skipped] --compile-layouts is not supported on this device.
-echo   That's expected on Android 12+ - the view compiler was removed
+echo   That's expected outside Android 10-13 - the option exists only there,
 echo   and ART Service handles layout optimization during normal dexopt.
 goto _hc_done
 
@@ -3818,27 +7199,44 @@ goto animspeed
 :lstused
 cls
 call :logo
+title Clear Last Used
+:: Clearing the last-used times is a test hook: Android rates each app again at its next idle
+:: check (every few hours) and puts one with no last use in the NEVER bucket - no alarms, no jobs -
+:: until it is opened. So it is a separate choice, said plainly, never part of the cleanup.
+echo  Cleanup: clears the debug-app and heap-watch settings, the exit and crash history Android
+echo  keeps for each app ^(Show broken apps reads it^), and unfinished shared-file uploads.
+echo.
+if !SDK! LSS 33 echo  Clearing every app's last-used time needs Android 13 or newer, so only the cleanup is offered.
+if !SDK! LSS 33 echo.
+if !SDK! LSS 33 echo    [C] Cleanup    [B] Back
+if !SDK! GEQ 33 echo  Optional: clear every app's last-used time. Android then rates each app as never used: at
+if !SDK! GEQ 33 echo  its next check ^(within about 3 hours^), apps it does not exempt stop getting alarms and
+if !SDK! GEQ 33 echo  background jobs until you open each one again. There is no undo, and nothing gets faster.
+if !SDK! GEQ 33 echo.
+if !SDK! GEQ 33 echo    [C] Cleanup only    [A] Cleanup and clear the last-used times    [B] Back
+:: Ctrl+C makes choice return 0; treat it as Back.
+choice /c:CAB /n >nul
+if errorlevel 3 goto Optimize
+if not errorlevel 1 goto Optimize
+if not errorlevel 2 goto _clearlast_clean
+if !SDK! LSS 33 goto lstused
+
+:_clearlast_run
 title Clear Last Used Is Running^^!
 :: The loop runs in the device shell: one adb call, not one per package, and not one long ';'
 :: string built here, which would overrun cmd's 8191-char line. Stderr goes to /dev/null rather
 :: than into stdout - that needs an ampersand, which breaks inside this quoted for /f command.
-:: Lists what was attempted, not what worked; the per-app clear needs API 33 or newer.
-set "_cl_hi="
-for /f "eol=0 delims=0123456789" %%n in ("%SDK%") do set "_cl_hi=1"
-if defined _cl_hi goto _clearlast_run
-if %SDK% GEQ 33 goto _clearlast_run
-echo  [%y%NOTE%w%] This device reports Android SDK %SDK%. The per-app command needs SDK 33
-echo         ^(Android 13^) or newer, so the list below will scroll past without
-echo         clearing anything. The cleanup commands after it still run.
+:: Lists what was attempted, not what worked.
 echo.
-
-:_clearlast_run
 for /f "delims=" %%a in ('adb shell "pm list packages | while read p; do p=${p#package:}; cmd usagestats clear-last-used-timestamps $p >/dev/null 2>/dev/null; echo $p; done" ^<nul') do (
 echo %%a ━ attempted
 )
 echo.
+echo Per-package clear finished.
+
+:_clearlast_clean
 echo.
-echo Per-package clear finished. Running cleanup commands...
+echo Running the cleanup commands...
 adb shell cmd activity clear-debug-app <nul
 adb shell cmd activity clear-exit-info <nul
 adb shell cmd activity clear-watch-heap all <nul
@@ -3955,7 +7353,7 @@ echo  Free space on /data BEFORE:
 for /f "delims=" %%i in ('adb shell df -h /data 2^>nul ^<nul ^| findstr /v "Filesystem"') do echo    %%i
 echo.
 echo  Running 'sm fstrim'...
-:: stdin from nul as on every adb call: else a stray newline lets the next pause return at once.
+:: stdin from nul, as on nearly every adb call: else a stray newline lets the next pause return at once.
 call :_act_reset
 adb shell sm fstrim <nul
 call :_act_rc !errorlevel! "fstrim requested"
@@ -4150,8 +7548,9 @@ set "mode=" & set /p mode="Choose A Mode >> "
 call :_noin mode || goto dcx_noinput
 :: Validate mode against the list ART accepts.
 set "modeok=0"
+:: ART matches filter names case-sensitively, so a match takes the list's own spelling.
 for %%m in (speed speed-profile verify quicken everything everything-profile) do (
-    if /i "!mode!"=="%%m" set "modeok=1"
+    if /i "!mode!"=="%%m" (set "modeok=1" & set "mode=%%m")
 )
 :: The modes live in three places - the Valid modes line, this loop and the error; keep them equal.
 :: Keep :: comments out of the if block below: inside it they print a drive error.
@@ -4206,7 +7605,7 @@ pause > nul
 goto Optimize
 
 :cache
-mode 100,37
+if not defined DCX_NOMODE mode 100,37
 cls
 title Clear Cache
 echo [1] %c%Clear Cache%w%
@@ -4228,7 +7627,8 @@ echo [3] %c%Back%w%
 echo.
 set "k=" & set /p k="Choose an option >> "
 call :_noin k || goto dcx_noinput
-:: Each sub-screen returns to the screen it came from.
+:: After a trim or a wipe DCX goes to Optimize Android; a cancel, or a wipe refused for lack of
+:: root, comes back here.
 if "!k!"=="1" goto cache_trim
 if "!k!"=="2" goto cache_wipe
 if "!k!"=="3" goto cache
@@ -4244,7 +7644,7 @@ if errorlevel 1 (
     echo [%g%+%w%] Trim requested. Press any key.
 )
 pause > nul
-goto sdgb
+goto Optimize
 
 :cache_wipe
 cls
@@ -4253,7 +7653,11 @@ echo.
 echo [C] Cancel
 echo [Y] Yes, wipe all app caches (requires root)
 choice /c:CY /n > nul
+:: Only Y wipes: choice returns 255 at end of input and 0 on Ctrl+C, and 255 passes "errorlevel 2".
+if errorlevel 3 goto cache_wipe_no
 if errorlevel 2 goto cache_wipe_go
+
+:cache_wipe_no
 echo Cancelled.
 pause > nul
 goto sdgb
@@ -4275,22 +7679,19 @@ echo Wiping all app cache folders...
 adb shell "su -c 'for p in /data/data/*/cache; do rm -rf $p/*; done'" <nul
 echo Cache wipe complete. A reboot is recommended.
 pause > nul
-goto sdgb
+goto Optimize
 :: battery
 :Battery
 @echo off
 cls
 title Battery Mode
 cls
-echo                                                                                            Page%g%[%w%1/2%g%]
+echo                                                                                          Page%g%[%w%1/2%g%]
 call :logo
 echo          ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 call :_uptime
 if defined _upt echo           [%g%+%w%]Uptime: !_upt!
-set "cpucheck=N/A"
-for /f "tokens=2 delims=:" %%i in ('adb shell dumpsys cpuinfo ^<nul 2^>nul ^| findstr /C:"Load:"') do set "cpucheck=%%i"
-for /f "delims=" %%a in ("!cpucheck!") do set "cpucheck=%%a"
-echo           [%g%+%w%]!cpucheck! LOAD
+call :_cpu_line
 echo          ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 echo.
 echo.
@@ -4309,7 +7710,9 @@ echo                                     %gold%[%w%12%gold%]%w% Back
 
 :Battery_ask
 :: Re-ask without redrawing on empty input, so a phantom empty line does not re-run the probes.
+if defined _AN call :_anim_go
 set "opt=" & set /p opt="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin opt || goto dcx_noinput
 if not defined opt goto Battery_ask
 if "!opt!"=="1" goto saverpower
@@ -4330,7 +7733,7 @@ goto Battery_ask
 :nextpage
 cls
 title Battery Mode
-echo                                                                                            Page%g%[%w%2/2%g%]
+echo                                                                                          Page%g%[%w%2/2%g%]
 echo.
 echo.
 call :logo
@@ -4377,7 +7780,7 @@ call :logo
 echo.
 echo  Restrict one package without the full Hibernate App hammer.
 echo  Levels use real ADB commands: set-inactive, standby-bucket,
-echo  bg-restriction-level, and ^(API 34+^) app_hibernation set-state.
+echo  ^(Android 14+^) bg-restriction-level and ^(Android 12+^) app_hibernation set-state.
 echo.
 set "BPKG=" & set /p BPKG="Package name, or part of one >> "
 call :_noin BPKG || goto dcx_noinput
@@ -4413,14 +7816,14 @@ echo  Current:
 set "_inact=" & set "_bucket=" & set "_hib="
 for /f "delims=" %%i in ('adb shell am get-inactive !BPKG! 2^>nul ^<nul') do set "_inact=%%i"
 for /f "delims=" %%i in ('adb shell am get-standby-bucket !BPKG! 2^>nul ^<nul') do set "_bucket=%%i"
-if %SDK% GEQ 34 for /f "delims=" %%i in ('adb shell cmd app_hibernation get-state !BPKG! 2^>nul ^<nul') do set "_hib=%%i"
+if %SDK% GEQ 31 for /f "delims=" %%i in ('adb shell cmd app_hibernation get-state !BPKG! 2^>nul ^<nul') do set "_hib=%%i"
 echo    inactive        : !_inact!
 echo    standby-bucket  : !_bucket!
-if %SDK% GEQ 34 (echo    hibernation     : !_hib!) else (echo    hibernation     : ^(needs API 34+^))
+if %SDK% GEQ 31 (echo    hibernation     : !_hib!) else (echo    hibernation     : ^(needs Android 12+^))
 echo.
 echo    %g%[%w%1%g%]%w% Light   - inactive on, standby rare
-echo    %g%[%w%2%g%]%w% Medium  - restricted bucket + bg-restriction
-echo    %g%[%w%3%g%]%w% Heavy   - hibernation state ^(API 34+^) + medium + battery exemption off
+echo    %g%[%w%2%g%]%w% Medium  - restricted bucket ^(rare before Android 11^) + bg-restriction ^(14+^)
+echo    %g%[%w%3%g%]%w% Heavy   - hibernation ^(Android 12+^) + medium + battery exemption off
 echo    %g%[%w%4%g%]%w% Unrestrict - active / unrestricted / hibernation off
 echo    %g%[%w%5%g%]%w% Back
 set "ab=" & set /p ab="Choose An Option >> "
@@ -4449,8 +7852,12 @@ echo.
 call :_act_reset
 adb shell am set-inactive !BPKG! true <nul
 call :_act_rc !errorlevel! "inactive flag set"
-adb shell am set-standby-bucket !BPKG! restricted <nul
-call :_act_rc !errorlevel! "standby bucket = restricted"
+:: The restricted bucket came with Android 11; before it am knows only active .. never, so rare.
+set "_bpbk=restricted"
+if %SDK% LSS 30 set "_bpbk=rare"
+if %SDK% LSS 30 echo [%b%i%w%] The restricted bucket needs Android 11 - rare is used instead.
+adb shell am set-standby-bucket !BPKG! !_bpbk! <nul
+call :_act_rc !errorlevel! "standby bucket = !_bpbk!"
 :: restricted_bucket is the level; restricted is only a bucket name. The level exists from Android 14.
 if %SDK% GEQ 34 adb shell cmd activity set-bg-restriction-level --user 0 !BPKG! restricted_bucket <nul
 if %SDK% GEQ 34 call :_act_rc !errorlevel! "background restriction level = restricted_bucket"
@@ -4460,25 +7867,41 @@ if "%DCX_VFAIL%"=="0" echo  Applied Medium restrict.
 goto appbattery_done
 
 :appbattery_heavy
-if %SDK% LSS 34 (
-    echo  %y%API %SDK% - heavy hibernation needs 34+. Applying Medium instead.%w%
+:: cmd app_hibernation exists from Android 12. The restriction level that goes with it is named
+:: hibernation on 14 and force_stopped from 15, which no longer takes the old name.
+if %SDK% LSS 31 (
+    echo  %y%API %SDK% - hibernation needs Android 12 or newer. Applying Medium instead.%w%
     goto appbattery_med
 )
 :: The battery-optimisation exemption goes too: capture it before any change, as App check does.
 call :_tw_undo_bgm !BPKG!
 if errorlevel 2 goto appbattery_noundo
 if errorlevel 1 (set "_bpu=") else set "_bpu=1"
-adb shell am set-inactive !BPKG! true <nul
-adb shell am set-standby-bucket !BPKG! restricted <nul
-adb shell cmd activity set-bg-restriction-level --user 0 !BPKG! hibernation <nul
-adb shell cmd app_hibernation set-state !BPKG! true <nul
-adb shell cmd deviceidle whitelist -!BPKG! <nul >nul 2>&1
+set "_bpwl="
+adb shell cmd deviceidle whitelist =!BPKG! <nul >"!DCX_TMP!\bpwl.txt" 2>nul
+(findstr /b /c:"true" <"!DCX_TMP!\bpwl.txt") >nul 2>&1 && set "_bpwl=1"
+set "_bplv="
+if %SDK% GEQ 34 set "_bplv=hibernation"
+if %SDK% GEQ 35 set "_bplv=force_stopped"
 echo.
-if defined _bpu echo [%b%i%w%] Battery-optimisation exemption removed - Tweaks ^> Undo can put it back.
-if not defined _bpu echo [%y%WARN%w%] Battery-optimisation exemption removed - not recorded for Undo.
+call :_act_reset
+adb shell am set-inactive !BPKG! true <nul
+call :_act_rc !errorlevel! "inactive flag set"
+adb shell am set-standby-bucket !BPKG! restricted <nul
+call :_act_rc !errorlevel! "standby bucket = restricted"
+if defined _bplv adb shell cmd activity set-bg-restriction-level --user 0 !BPKG! !_bplv! <nul
+if defined _bplv call :_act_rc !errorlevel! "background restriction level = !_bplv!"
+if not defined _bplv echo [%b%i%w%] background restriction level: needs Android 14 - skipped.
+adb shell cmd app_hibernation set-state !BPKG! true <nul
+call :_act_rc !errorlevel! "hibernation state set"
+adb shell cmd deviceidle whitelist -!BPKG! <nul >nul 2>&1
 set "_hib="
 for /f "delims=" %%i in ('adb shell cmd app_hibernation get-state !BPKG! 2^>nul ^<nul') do set "_hib=%%i"
-if /i "!_hib!"=="true" (echo [%g%+%w%] hibernation state = true) else (echo [%y%WARN%w%] hibernation readout = "!_hib!")
+if /i "!_hib!"=="true" (echo [%g%+%w%] hibernation state = true& set /a DCX_VOK+=1) else (echo [%y%WARN%w%] hibernation readout = "!_hib!"& set /a DCX_VFAIL+=1)
+if defined _bpwl if defined _bpu echo [%b%i%w%] Battery-optimisation exemption removed - Tweaks ^> Undo can put it back.
+if defined _bpwl if not defined _bpu echo [%y%WARN%w%] Battery-optimisation exemption removed - not recorded for Undo.
+call :_act_summary
+if "%DCX_VFAIL%"=="0" echo  Applied Heavy restrict.
 goto appbattery_done
 
 :appbattery_clear
@@ -4492,8 +7915,8 @@ call :_act_rc !errorlevel! "standby bucket = active"
 if %SDK% GEQ 34 adb shell cmd activity set-bg-restriction-level --user 0 !BPKG! unrestricted <nul
 if %SDK% GEQ 34 call :_act_rc !errorlevel! "background restriction level = unrestricted"
 if %SDK% LSS 34 echo [%b%i%w%] background restriction level: needs Android 14 - skipped.
-if %SDK% GEQ 34 adb shell cmd app_hibernation set-state !BPKG! false <nul
-if %SDK% GEQ 34 call :_act_rc !errorlevel! "hibernation state = false"
+if %SDK% GEQ 31 adb shell cmd app_hibernation set-state !BPKG! false <nul
+if %SDK% GEQ 31 call :_act_rc !errorlevel! "hibernation state = false"
 call :_act_summary
 if "%DCX_VFAIL%"=="0" echo  Restrictions cleared ^(reboot recommended if the app still misbehaves^).
 goto appbattery_done
@@ -4614,7 +8037,8 @@ goto appcheck_hold
 :appcheck_notinst
 echo.
 echo [%r%^^!%w%] !ACK_PKG! is not installed for this user.
-echo        If Debloat removed it, App Manager - Restore a removed app brings it back.
+echo        If Debloat removed a system app, App Manager - Restore brings it back ^(Android 8+^);
+echo        any other app comes back only from its store.
 goto appcheck_hold
 
 :appcheck_notmp
@@ -4741,7 +8165,7 @@ if not "!_ac_hib!"=="1" goto appcheck_clear_idle
 adb shell cmd app_hibernation set-state !ACK_PKG! false <nul >nul 2>&1
 adb shell cmd app_hibernation get-state !ACK_PKG! <nul >"!_acd!\hb.txt" 2>nul
 set "_ac_vg="
-findstr /b /c:"false" "!_acd!\hb.txt" >nul 2>&1 && set "_ac_vg=1"
+(findstr /b /c:"false" <"!_acd!\hb.txt") >nul 2>&1 && set "_ac_vg=1"
 call :_ac_vres "not hibernated"
 
 :appcheck_clear_idle
@@ -4753,7 +8177,7 @@ if not defined _ac_sbhi goto appcheck_clear_lv
 adb shell am set-inactive !ACK_PKG! false <nul >nul 2>&1
 adb shell am get-inactive !ACK_PKG! <nul >"!_acd!\in.txt" 2>nul
 set "_ac_vg="
-findstr /b /c:"Idle=false" "!_acd!\in.txt" >nul 2>&1 && set "_ac_vg=1"
+(findstr /b /c:"Idle=false" <"!_acd!\in.txt") >nul 2>&1 && set "_ac_vg=1"
 call :_ac_vres "not idle for now - Android re-rates it from real use within hours"
 
 :appcheck_clear_lv
@@ -4777,7 +8201,7 @@ goto appcheck_done
 :appcheck_clear_none
 echo.
 echo [%g%OK%w%] Nothing to clear: what was read already matches Android's default.
-if "!_ac_stp!"=="1" echo      It is still force-stopped - [5] clears that.
+if "!_ac_stp!"=="1" echo      It is still force-stopped - [6] clears that.
 goto appcheck_done
 
 :appcheck_unstop
@@ -4804,7 +8228,7 @@ call :_act_rc !errorlevel! "pm unstop"
 :appcheck_unstop_chk
 adb shell "dumpsys package !ACK_PKG! | grep -m1 'User 0: ceDataInode='" <nul >"!_acd!\pk.txt" 2>nul
 set "_ac_vg="
-findstr /c:" stopped=false" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_vg=1"
+(findstr /c:" stopped=false" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_vg=1"
 call :_ac_vres "not force-stopped"
 call :_act_summary
 goto appcheck_done
@@ -4817,53 +8241,53 @@ if not exist "!_acd!\" md "!_acd!" >nul 2>&1
 if not exist "!_acd!\" exit /b 2
 del /q "!_acd!\*.txt" >nul 2>&1
 adb shell "dumpsys package !ACK_PKG! | grep -m1 'User 0: ceDataInode='; echo _DCXEND" <nul >"!_acd!\pk.txt" 2>nul
-findstr /c:"_DCXEND" "!_acd!\pk.txt" >nul 2>&1 || exit /b 1
-findstr /c:" installed=true" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_inst=1"
+(findstr /c:"_DCXEND" <"!_acd!\pk.txt") >nul 2>&1 || exit /b 1
+(findstr /c:" installed=true" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_inst=1"
 if not defined _ac_inst (adb shell pm path !ACK_PKG! <nul >nul 2>&1 && set "_ac_inst=2")
 if not defined _ac_inst exit /b 0
-findstr /c:" stopped=true" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_stp=1"
-findstr /c:" stopped=false" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_stp=0"
+(findstr /c:" stopped=true" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_stp=1"
+(findstr /c:" stopped=false" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_stp=0"
 set "_ac_nl=0"
-findstr /c:" notLaunched=true" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_nl=1"
-findstr /c:" suspended=true" "!_acd!\pk.txt" >nul 2>&1 && set "_ac_sus=1"
-for %%e in (2 3 4) do findstr /c:" enabled=%%e " "!_acd!\pk.txt" >nul 2>&1 && set "_ac_dis=1"
+(findstr /c:" notLaunched=true" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_nl=1"
+(findstr /c:" suspended=true" <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_sus=1"
+for %%e in (2 3 4) do (findstr /c:" enabled=%%e " <"!_acd!\pk.txt") >nul 2>&1 && set "_ac_dis=1"
 if %SDK% GEQ 33 adb shell "dumpsys package !ACK_PKG! | grep -m1 'POST_NOTIFICATIONS: granted='" <nul >"!_acd!\pn.txt" 2>nul
-if %SDK% GEQ 33 findstr /c:"POST_NOTIFICATIONS: granted=true" "!_acd!\pn.txt" >nul 2>&1 && set "_ac_pn=1"
-if %SDK% GEQ 33 findstr /c:"POST_NOTIFICATIONS: granted=false" "!_acd!\pn.txt" >nul 2>&1 && set "_ac_pn=0"
+if %SDK% GEQ 33 (findstr /c:"POST_NOTIFICATIONS: granted=true" <"!_acd!\pn.txt") >nul 2>&1 && set "_ac_pn=1"
+if %SDK% GEQ 33 (findstr /c:"POST_NOTIFICATIONS: granted=false" <"!_acd!\pn.txt") >nul 2>&1 && set "_ac_pn=0"
 adb shell cmd appops get !ACK_PKG! RUN_ANY_IN_BACKGROUND <nul >"!_acd!\op.txt" 2>nul
 call :_ac_opmode op RUN_ANY_IN_BACKGROUND _ac_op _ac_opu
 :: The marker follows only a clean exit, so a refused list never reads as not listed.
 adb shell "cmd deviceidle whitelist && echo _DCXEND" <nul >"!_acd!\wl.txt" 2>nul
-findstr /c:"_DCXEND" "!_acd!\wl.txt" >nul 2>&1 && set "_ac_wlu=0"
+(findstr /c:"_DCXEND" <"!_acd!\wl.txt") >nul 2>&1 && set "_ac_wlu=0"
 if defined _ac_wlu set "_ac_wls=0"
-if defined _ac_wlu findstr /b /c:"user,!ACK_PKG!," "!_acd!\wl.txt" >nul 2>&1 && set "_ac_wlu=1"
-if defined _ac_wlu findstr /b /c:"system,!ACK_PKG!," "!_acd!\wl.txt" >nul 2>&1 && set "_ac_wls=1"
-if defined _ac_wlu findstr /b /c:"system-excidle,!ACK_PKG!," "!_acd!\wl.txt" >nul 2>&1 && set "_ac_wlx=1"
+if defined _ac_wlu (findstr /b /c:"user,!ACK_PKG!," <"!_acd!\wl.txt") >nul 2>&1 && set "_ac_wlu=1"
+if defined _ac_wlu (findstr /b /c:"system,!ACK_PKG!," <"!_acd!\wl.txt") >nul 2>&1 && set "_ac_wls=1"
+if defined _ac_wlu (findstr /b /c:"system-excidle,!ACK_PKG!," <"!_acd!\wl.txt") >nul 2>&1 && set "_ac_wlx=1"
 adb shell am get-standby-bucket !ACK_PKG! <nul >"!_acd!\sb.txt" 2>nul
 :: Ascending, so 50 overrides the 5 that /b also finds in it.
-for %%n in (5 10 20 30 40 45 50) do findstr /b /c:"%%n" "!_acd!\sb.txt" >nul 2>&1 && set "_ac_sb=%%n"
+for %%n in (5 10 20 30 40 45 50) do (findstr /b /c:"%%n" <"!_acd!\sb.txt") >nul 2>&1 && set "_ac_sb=%%n"
 for %%n in (40 45 50) do if "!_ac_sb!"=="%%n" set "_ac_sbhi=1"
 adb shell am get-inactive !ACK_PKG! <nul >"!_acd!\in.txt" 2>nul
-findstr /b /c:"Idle=true" "!_acd!\in.txt" >nul 2>&1 && set "_ac_idle=1"
-findstr /b /c:"Idle=false" "!_acd!\in.txt" >nul 2>&1 && set "_ac_idle=0"
+(findstr /b /c:"Idle=true" <"!_acd!\in.txt") >nul 2>&1 && set "_ac_idle=1"
+(findstr /b /c:"Idle=false" <"!_acd!\in.txt") >nul 2>&1 && set "_ac_idle=0"
 if %SDK% GEQ 34 call :_ac_lvread
 if %SDK% GEQ 31 adb shell cmd app_hibernation get-state !ACK_PKG! <nul >"!_acd!\hb.txt" 2>nul
-if %SDK% GEQ 31 findstr /b /c:"true" "!_acd!\hb.txt" >nul 2>&1 && set "_ac_hib=1"
-if %SDK% GEQ 31 findstr /b /c:"false" "!_acd!\hb.txt" >nul 2>&1 && set "_ac_hib=0"
+if %SDK% GEQ 31 (findstr /b /c:"true" <"!_acd!\hb.txt") >nul 2>&1 && set "_ac_hib=1"
+if %SDK% GEQ 31 (findstr /b /c:"false" <"!_acd!\hb.txt") >nul 2>&1 && set "_ac_hib=0"
 exit /b 0
 
 :_ac_lvread
 set "_ac_lv="
 adb shell cmd activity get-bg-restriction-level --user 0 !ACK_PKG! <nul >"!_acd!\lv.txt" 2>nul
-for %%l in (unknown unrestricted exempted adaptive_bucket restricted_bucket background_restricted hibernation stopped user_only custom) do findstr /b /c:"%%l" "!_acd!\lv.txt" >nul 2>&1 && set "_ac_lv=%%l"
+for %%l in (unknown unrestricted exempted adaptive_bucket restricted_bucket background_restricted hibernation stopped user_only custom) do (findstr /b /c:"%%l" <"!_acd!\lv.txt") >nul 2>&1 && set "_ac_lv=%%l"
 exit /b 0
 
 :_ac_opmode
 :: %1 answer file, %2 op, %3 / %4 package and uid mode. No line = allow, empty = no answer.
 set "%~3=" & set "%~4="
-findstr /b /c:"No operations." "!_acd!\%~1.txt" >nul 2>&1 && set "%~3=allow"
-for %%m in (allow ignore deny foreground default) do findstr /b /c:"Uid mode: %~2: %%m" "!_acd!\%~1.txt" >nul 2>&1 && set "%~4=%%m"
-for %%m in (allow ignore deny foreground default) do findstr /b /c:"%~2: %%m" "!_acd!\%~1.txt" >nul 2>&1 && set "%~3=%%m"
+(findstr /b /c:"No operations." <"!_acd!\%~1.txt") >nul 2>&1 && set "%~3=allow"
+for %%m in (allow ignore deny foreground default) do (findstr /b /c:"Uid mode: %~2: %%m" <"!_acd!\%~1.txt") >nul 2>&1 && set "%~4=%%m"
+for %%m in (allow ignore deny foreground default) do (findstr /b /c:"%~2: %%m" <"!_acd!\%~1.txt") >nul 2>&1 && set "%~3=%%m"
 if defined %~4 if not defined %~3 set "%~3=allow"
 exit /b 0
 
@@ -4890,9 +8314,9 @@ exit /b
 :: BLOCKS = nothing arrives until it is fixed, DELAYS = arrives late.
 set "_ac_nb=0" & set "_ac_nd=0" & set "_ac_nu=0"
 if "!_ac_stp!!_ac_nl!"=="11" call :_ac_ln B "Never opened since it was installed: no push, alarms or jobs"
-if "!_ac_stp!!_ac_nl!"=="11" call :_ac_ln C "until it is opened once. [5] clears it."
+if "!_ac_stp!!_ac_nl!"=="11" call :_ac_ln C "until it is opened once. [6] clears it."
 if "!_ac_stp!!_ac_nl!"=="10" call :_ac_ln B "Force-stopped by Force stop, Kill all or hibernation: no push,"
-if "!_ac_stp!!_ac_nl!"=="10" call :_ac_ln C "alarms or jobs until it is opened once. [5] clears it."
+if "!_ac_stp!!_ac_nl!"=="10" call :_ac_ln C "alarms or jobs until it is opened once. [6] clears it."
 if "!_ac_stp!"=="0" call :_ac_ln K "Not force-stopped."
 if not defined _ac_stp call :_ac_ln U "Force-stop state could not be read."
 if "!_ac_sus!"=="1" call :_ac_ln B "Paused by Digital Wellbeing, Focus mode or an app timer."
@@ -4973,8 +8397,8 @@ exit /b 1
 :: %1 = on or off: where the app should now be on the user Doze allowlist; read back with =pkg.
 adb shell cmd deviceidle whitelist =!ACK_PKG! <nul >"!_acd!\vw.txt" 2>nul
 set "_ac_vg=no answer"
-findstr /b /c:"true" "!_acd!\vw.txt" >nul 2>&1 && set "_ac_vg=on"
-findstr /b /c:"false" "!_acd!\vw.txt" >nul 2>&1 && set "_ac_vg=off"
+(findstr /b /c:"true" <"!_acd!\vw.txt") >nul 2>&1 && set "_ac_vg=on"
+(findstr /b /c:"false" <"!_acd!\vw.txt") >nul 2>&1 && set "_ac_vg=off"
 if "!_ac_vg!"=="%~1" (echo [%g%+%w%] Doze allowlist: %~1 & set /a DCX_VOK+=1 & exit /b 0)
 echo [%r%^^!%w%] wanted Doze allowlist %~1, the phone reports !_ac_vg!.
 set /a DCX_VFAIL+=1
@@ -5005,8 +8429,8 @@ exit /b 0
 :: %1 package: its user Doze allowlist entry, as whitelist + or -. errorlevel 1 as above.
 adb shell cmd deviceidle whitelist =%~1 <nul >"!_acd!\uw.txt" 2>nul
 set "_ac_ub="
-findstr /b /c:"true" "!_acd!\uw.txt" >nul 2>&1 && set "_ac_ub=+"
-findstr /b /c:"false" "!_acd!\uw.txt" >nul 2>&1 && set "_ac_ub=-"
+(findstr /b /c:"true" <"!_acd!\uw.txt") >nul 2>&1 && set "_ac_ub=+"
+(findstr /b /c:"false" <"!_acd!\uw.txt") >nul 2>&1 && set "_ac_ub=-"
 if defined _ac_ub goto _ac_undo_wl_emit
 >>"!EXP_UNDO!" echo :: DCX_SKIP deviceidle whitelist %~1 - the device did not answer
 exit /b 1
@@ -5087,7 +8511,7 @@ set "TS=%TS: =_%"
 set "WLREPORT=!TEMP!\dcx_wakelocks_%TS%.txt"
 (
     echo ===========================================================
-    echo  DCX Wake-Lock Audit - %date% %time%
+    echo  DCX Wake-Lock Audit - !date! !time!
     echo ===========================================================
     echo.
     echo    [1/5] held wake locks ^(this one is the slowest^)... 1>CON
@@ -5100,9 +8524,9 @@ set "WLREPORT=!TEMP!\dcx_wakelocks_%TS%.txt"
     echo.
     echo    [2/5] battery stats since last charge... 1>CON
     echo [Section 2] Top wake-lock holders since last full charge
-    echo  ^(Look at "Wake lock" totals - highest = biggest drainers.^)
+    echo  ^(Each "Wake lock" line: an app, its wake lock and the time it was held, longest first.^)
     echo -----------------------------------------------------------
-    adb shell "dumpsys batterystats --charged 2>/dev/null | head -200" <nul
+    adb shell "dumpsys batterystats --charged 2>/dev/null | grep -E '^  (All partial wake locks:|Wake lock )' | head -40" <nul
     echo.
     echo.
     echo    [3/5] doze state... 1>CON
@@ -5114,8 +8538,9 @@ set "WLREPORT=!TEMP!\dcx_wakelocks_%TS%.txt"
     echo.
     echo    [4/5] alarms and wakeups... 1>CON
     echo [Section 4] Top alarms ^(background wakeups^)
+    echo  ^(Each entry: how long an app's alarms ran, how many woke the phone, then the alarm's tag.^)
     echo -----------------------------------------------------------
-    adb shell "dumpsys alarm 2>/dev/null | grep -E 'Top Alarms|wakeups in last|act=' | head -50" <nul
+    adb shell "dumpsys alarm 2>/dev/null | sed -n '/Top Alarms:/,/^$/p' | head -50" <nul
     echo.
     echo.
     echo    [5/5] CPU consumers... 1>CON
@@ -5128,7 +8553,7 @@ set "WLREPORT=!TEMP!\dcx_wakelocks_%TS%.txt"
     echo    - PARTIAL_WAKE_LOCK in Section 1 = active drainers
     echo    - In Section 2, an app with ^>1h "Wake lock" since charge
     echo      is the prime suspect
-    echo    - High wakeup count in Section 4 = app pinging too often
+    echo    - A high wakeups count in Section 4 = an app waking the phone too often
     echo    - If mState ^^!= IDLE while screen is off, doze is blocked
     echo ===========================================================
 ) > "!WLREPORT!" < nul
@@ -5233,7 +8658,7 @@ goto drainboard_scanned
 :drainboard_rank2
 type nul >"!_dlf!\keys.txt"
 for /l %%i in (1,1,!_dl_n!) do call :_dl_key %%i
-"%SystemRoot%\System32\sort.exe" /r "!_dlf!\keys.txt" /o "!_dlf!\rank.txt"
+"%SystemRoot%\System32\sort.exe" /r <"!_dlf!\keys.txt" >"!_dlf!\rank.txt"
 for /f "usebackq tokens=2" %%i in ("!_dlf!\rank.txt") do if !_DL_TOP! LSS 15 call :_dl_top %%i
 set "_dl_state=empty"
 if "!_DL_TOP!"=="0" goto drainboard_scanned
@@ -5280,7 +8705,7 @@ for /f "usebackq tokens=1,2" %%a in ("!_dlf!\alarm.txt.ok") do (
     set "_dl_pa=%%a" & set "_dl_pu=%%b" & call :_dl_alarm
 )
 echo    [6/6] wake locks held now...
-adb shell "dumpsys power 2>/dev/null | grep -E '^ *PARTIAL_WAKE_LOCK ' | grep -v ' DISABLED ' | sed -n 's/.* (uid=\([0-9][0-9]*\)[ )].*/\1/p'; echo _DCXOK" <nul >"!_dlf!\wl.txt" 2>nul
+adb shell "dumpsys power 2>/dev/null | grep -E '^ *PARTIAL_WAKE_LOCK ' | grep -v ' DISABLED ' | sed -n -e 'h' -e 's/.* (uid=\([0-9][0-9]*\)[ )].*/\1/p' -e 'g' -e 's/.* ws=WorkSource{\([0-9][0-9]*\)[ ,}].*/\1/p'; echo _DCXOK" <nul >"!_dlf!\wl.txt" 2>nul
 call :_dl_clean wl.txt
 for /f "usebackq delims=" %%a in ("!_dlf!\wl.txt.ok") do (
     if "%%a"=="_DCXOK" set "_dl_okL=1"
@@ -5319,7 +8744,7 @@ if not defined _dl_caplo if defined _dl_capn if not defined _dl_capc echo  The p
 if "!_dl_state!"=="empty" goto drainboard_emptymsg
 set "_dl_h1=     Bg"
 if not defined _dl_split set "_dl_h1=  Total"
-if not defined _dl_split if !SDK! LSS 34 echo  %y%Android before 14 does not split battery use into foreground and background%w% - ranked by total use.
+if not defined _dl_split if !SDK! LSS 34 echo  %y%Android before 14 does not split use into foreground and background%w% - ranked by total use.
 if not defined _dl_split if !SDK! GEQ 34 echo  %y%This phone does not split use into foreground and background%w% - ranked by total use.
 echo.
 echo  %d%  # !_dl_h1!      Fg  Wake Now Bucket   Doze    App%w%
@@ -5327,7 +8752,7 @@ for /l %%p in (1,1,!_DL_TOP!) do call :_dl_line %%p
 echo.
 if defined _dl_split echo  %d%Bg = background incl. foreground services and cached.  Wake = alarm wake-ups since boot.%w%
 if not defined _dl_split echo  %d%Total = all use since the reset.  Wake = alarm wake-ups since boot.%w%
-echo  %d%Now = holds a partial wake lock now.  Doze = exempt from Doze ^(user / system^).  ? = not read.%w%
+echo  %d%Now = a wake lock held now, by the app or for it.  Doze = exempt ^(user / system^).  ? = not read.%w%
 if !_DL_TOP! LSS 3 echo  [%b%i%w%] Only !_DL_TOP! app^(s^) so far: the stats reset at a full charge, so the list starts short.
 if defined _dl_over echo  [%b%i%w%] The apps' estimates add up to about !_dl_over! mAh, more than the gauge measured: this
 if defined _dl_over echo      phone's power model over-counts. Compare the apps with each other, not with the battery.
@@ -5671,7 +9096,7 @@ if "!_dl_pc%~1!"=="0" set "_dl_v7=uid !_dlp_u%~1!"
 if "!_dl_pc%~1!"=="0" if defined _dl_okP set "_dl_v7=uid !_dlp_u%~1!, no app now"
 set /a "_dl_x=_dl_pc%~1-1"
 if !_dl_x! GTR 0 set "_dl_v7=!_dl_v7! +!_dl_x! shared"
-if not "!_dl_v7:~51!"=="" set "_dl_v7=!_dl_v7:~0,50!~"
+if not "!_dl_v7:~50!"=="" set "_dl_v7=!_dl_v7:~0,49!~"
 set "_dl_v5=!_dl_v5!        "
 set "_dl_v6=!_dl_v6!      "
 echo  !_dl_cc!!_dl_c0!%w% !_dl_v1! !_dl_v2! !_dl_v3! !_dl_v4! !_dl_v5:~0,8! !_dl_v6:~0,6!  !_dl_v7!
@@ -5712,7 +9137,8 @@ if not defined _dl_okD set "_dl_x=!_dl_x! Doze"
 if not defined _dl_okA set "_dl_x=!_dl_x! wake-ups"
 if not defined _dl_okL set "_dl_x=!_dl_x! wake-locks"
 if "!_dl_state!"=="empty" set "_dl_x="
-if defined _dl_x echo  [%y%WARN%w%] Not read:!_dl_x! ^(shown as ?^). If the phone dropped, reconnect and press R.
+if defined _dl_x echo  [%y%WARN%w%] Not read:!_dl_x! ^(shown as ?^).
+if defined _dl_x echo         If the phone dropped, reconnect and press R.
 if not "!_dl_bad!"=="0" echo  [%y%WARN%w%] Left out !_dl_bad! line^(s^) from the phone that were not in the expected shape.
 if defined _dl_cpuoff echo  [%y%WARN%w%] Toggle Logs Off ^(Battery page 1^) stopped per-app CPU time reading, so CPU use
 if defined _dl_cpuoff echo         is under-counted here. Toggle Logs On restores it from then on.
@@ -5724,10 +9150,15 @@ cls
 title Refresh Rate Lock
 call :logo
 echo.
+:: Android reads peak_refresh_rate from 10 and min_refresh_rate from 11; before 10, neither.
+if !SDK! GTR 0 if !SDK! LSS 29 goto refreshlock_old
 echo  Current:
 for /f "delims=" %%i in ('adb shell settings get system min_refresh_rate 2^>nul ^<nul')   do echo    min_refresh_rate  = %%i Hz
 for /f "delims=" %%i in ('adb shell settings get system peak_refresh_rate 2^>nul ^<nul')  do echo    peak_refresh_rate = %%i Hz
 echo.
+if !SDK! EQU 29 echo  %y%Android 10 reads only the peak, so 90 and 120 Hz are a cap there, not a lock: the%w%
+if !SDK! EQU 29 echo  %y%panel can still drop to 60. The minimum is read from Android 11.%w%
+if !SDK! EQU 29 echo.
 echo                                     %g%[%w%1%g%]%w% Lock to 60 Hz   (battery)
 echo                                     %g%[%w%2%g%]%w% Lock to 90 Hz
 echo                                     %g%[%w%3%g%]%w% Lock to 120 Hz  (smooth)
@@ -5791,8 +9222,17 @@ if not "!rl!"=="5" goto _skrl5
 :_skrl5
 if "!rl!"=="6" goto nextpage
 goto refreshlock
+
+:refreshlock_old
+echo  [%y%NOTE%w%] Android 9 and older read neither refresh-rate key ^(they came with Android 10^),
+echo         so nothing is sent from here.
+echo.
+echo Press Any Button To Go Back
+pause > nul
+goto nextpage
 :: ===================================================================
-:: Force Doze Now: deviceidle force-idle puts the device into deep idle until it is woken.
+:: Force Doze Now: deviceidle force-idle holds deep idle through unlock and charging until unforce
+:: or a reboot; battery unplug stops Android reading the battery, so the level shown freezes.
 :forcedoze
 cls
 title Force Doze Now
@@ -5801,7 +9241,9 @@ echo.
 echo  Immediately forces the device into deep idle (doze) mode.
 echo  Forcing also marks the battery "unplugged" - doze cannot hold while charging,
 echo  and the adb cable counts as charging. Option 2 undoes both.
-echo  Wakes up normally when you unlock or receive a high-priority push.
+echo  While forced, the phone stays in doze even when you unlock or charge it, until option 2
+echo  or a reboot: apps not on the Doze allowlist get no network, jobs or alarms, and the battery
+echo  level shown stays frozen at the moment of forcing.
 echo.
 echo                                     %g%[%w%1%g%]%w% Force doze now
 echo                                     %g%[%w%2%g%]%w% Unforce (restore scheduling + real battery state)
@@ -5820,10 +9262,21 @@ if not "!fd!"=="1" goto _skfd1
         goto forcedoze
     )
     adb shell dumpsys battery unplug <nul
-    adb shell dumpsys deviceidle force-idle <nul
-    echo Doze forced. The device now reports "unplugged" so idle can hold with the
-    echo cable in. Use option 2 when done - until then the battery UI shows the
-    echo spoofed state.
+    :: Only Android's own answer counts: "Now forced in to deep idle mode" (6.0: "... to idle mode");
+    :: a ROM with Doze off says "Unable to go deep idle".
+    set "_fdout="
+    for /f "delims=" %%r in ('adb shell dumpsys deviceidle force-idle ^<nul 2^>^&1') do set "_fdout=%%r"
+    if not defined _fdout set "_fdout=no answer from the phone"
+    if "!_fdout:Now forced in to =!"=="!_fdout!" (
+        adb shell dumpsys battery reset <nul
+        echo [%r%^^!%w%] Doze was not forced: !_fdout!
+        echo     The real battery state was put back, so nothing is left changed.
+        pause > nul
+        goto forcedoze
+    )
+    echo Doze forced. The device now reports "unplugged" so idle can hold with the cable in.
+    echo Until option 2 or a reboot it stays in doze even when unlocked, and the battery level
+    echo shown is frozen.
     pause > nul
     goto forcedoze
 
@@ -5933,21 +9386,24 @@ echo Real Auto sync is unchanged on modern Android.
 pause > nul
 goto syncmaster
 :: ===================================================================
-:: Voice Hotword: hotword_detection_enabled parks the always-on mic; manual assistant still works.
+:: Voice Hotword: hotword_detection_enabled is AOSP's Settings.Global.Wearable key (from Wear OS); no
+:: phone part of Android reads it, and Hey Google on a phone is the Google app's own setting. Like
+:: Account Sync it is labelled so and kept for the Backup/Restore round-trip.
 :hotwordtoggle
 cls
 title Voice Hotword Toggle
 call :logo
 echo.
-echo  Disables the always-on "Hey Google" / hotword pipeline.
-echo  You can still tap the assistant icon to use voice input.
-echo  Real battery save on devices with continuous mic listening.
+echo  Writes global hotword_detection_enabled only.
+echo  %y%Likely a placebo on a phone:%w% Android defines this key for Wear OS watches, and nothing
+echo  in a phone's Android reads it. "Hey Google" on a phone is switched in the Google app: its
+echo  Assistant settings, Hey Google ^& Voice Match. Kept so Backup/Restore can round-trip the value.
 echo.
 echo  Current:
 for /f "delims=" %%i in ('adb shell settings get global hotword_detection_enabled 2^>nul ^<nul') do echo    hotword_detection_enabled = %%i  (1=on, 0=off)
 echo.
-echo                                     %g%[%w%1%g%]%w% Enable hotword
-echo                                     %g%[%w%2%g%]%w% Disable hotword
+echo                                     %g%[%w%1%g%]%w% Set hotword_detection_enabled = 1
+echo                                     %g%[%w%2%g%]%w% Set hotword_detection_enabled = 0
 echo                                     %g%[%w%3%g%]%w% Back
 set "hw=" & set /p hw="Choose An Option >> "
 call :_noin hw || goto dcx_noinput
@@ -6041,9 +9497,10 @@ for /f "delims=" %%i in ('adb shell cmd app_hibernation get-state !pkgv2! 2^>nul
 if /i "!_hib!"=="false" (
     echo [%g%+%w%] !pkgv2! hibernation state = false
 ) else if /i "!_hib!"=="true" (
-    echo [%y%WARN%w%] !pkgv2! still reports hibernated - reboot may be required.
+    echo [%y%WARN%w%] !pkgv2! still hibernated - a reboot may be needed.
 ) else (
-    echo [%y%WARN%w%] Could not read hibernation state ^(got "!_hib!"^) - the reverts were sent, nothing is confirmed.
+    echo [%y%WARN%w%] The reverts were sent, but the hibernation state could not be read. The phone said:
+    echo        "!_hib!"
 )
 echo [#] Reboot recommended to finish the process.
 echo [#] A battery-optimisation exemption Hibernate removed comes back with Tweaks ^> Undo.
@@ -6101,7 +9558,8 @@ for %%b in (
     adb shell cmd appops set !pkgv2! %%b ignore <nul > nul 2>&1
 )
 adb shell cmd activity service-restart-backoff disable !pkgv2! <nul
-adb shell cmd activity set-bg-restriction-level --user 0 !pkgv2! hibernation <nul
+:: Android 15 renamed the level: hibernation is refused there, force_stopped is the same level.
+if %SDK% GEQ 35 (adb shell cmd activity set-bg-restriction-level --user 0 !pkgv2! force_stopped <nul) else (adb shell cmd activity set-bg-restriction-level --user 0 !pkgv2! hibernation <nul)
 adb shell cmd activity set-foreground-service-delegate --user 0 !pkgv2! stop <nul
 adb shell cmd activity set-inactive !pkgv2! true <nul
 adb shell cmd activity set-standby-bucket !pkgv2! restricted <nul
@@ -6125,9 +9583,10 @@ for /f "delims=" %%i in ('adb shell cmd app_hibernation get-state !pkgv2! 2^>nul
 if /i "!_hib!"=="true" (
     echo [%g%+%w%] !pkgv2! hibernation state = true
 ) else if /i "!_hib!"=="false" (
-    echo [%y%WARN%w%] !pkgv2! hibernation state still false - commands may be ignored on this OEM.
+    echo [%y%WARN%w%] !pkgv2! still not hibernated - this OEM may ignore it.
 ) else (
-    echo [%y%WARN%w%] Could not read hibernation state ^(got "!_hib!"^) - applied best-effort.
+    echo [%y%WARN%w%] Applied best-effort, but the hibernation state could not be read. The phone said:
+    echo        "!_hib!"
 )
 echo.
 echo Press Any Button To Go Back
@@ -6135,7 +9594,8 @@ pause > nul
 goto nextpage
 
 :_hib_noundo
-echo [%r%^^!%w%] DCX could not record !pkgv2!'s current state for Undo, so nothing was changed.
+echo [%r%^^!%w%] DCX could not record the current state for Undo, so nothing was changed:
+echo     !pkgv2!
 echo        Check the phone is connected and answering, then try again.
 echo.
 echo Press Any Button To Go Back
@@ -6294,15 +9754,22 @@ goto universallogs
 cls
 title Universal Toggle Logs\etc : Off
 call :logo
-:: Each log.tag name is read with delayed expansion off and must be a plain property name before
-:: it goes back to the phone. Each setprop is counted by its exit code.
-set "_lgok=0" & set "_lgfail=0" & set "_lgskip=0"
+:: Each log.tag name and value is read with delayed expansion off and must be plain before it goes
+:: back to the phone. Each setprop is counted by its exit code. Every value changed is recorded for
+:: On, per phone; a name already in the record keeps its first value (a second Off would see S).
+set "_lgok=0" & set "_lgfail=0" & set "_lgskip=0" & set "_lgsame=0" & set "_lgnr=0"
+if not exist "!PROFDIR!\" md "!PROFDIR!" >nul 2>&1
+call :_prof_rec logtags_off _lgf
+set "_lgrec=!_lgf!"
 setlocal DisableDelayedExpansion
-for /f "tokens=1 delims=:" %%a in ('adb shell getprop ^<nul ^| findstr "log.tag"') do (
+for /f "tokens=1,* delims=:" %%a in ('adb shell getprop ^<nul ^| findstr /l /c:"log.tag"') do (
     set "_lgraw=%%a"
+    set "_lgval=%%b"
+    rem The inner for drops the CR a legacy adb shell leaves at the end of the value.
+    for /f delims^=^ eol^= %%x in ("%%b") do set "_lgval=%%x"
     call :_lg_one S
 )
-endlocal & set "_lgok=%_lgok%" & set "_lgfail=%_lgfail%" & set "_lgskip=%_lgskip%"
+endlocal & set "_lgok=%_lgok%" & set "_lgfail=%_lgfail%" & set "_lgskip=%_lgskip%" & set "_lgsame=%_lgsame%" & set "_lgnr=%_lgnr%"
 call :_lg_report Off
 echo.
 echo Press Any Button To Go Back
@@ -6313,25 +9780,51 @@ goto nextpage
 cls
 title Universal toggle Logs\etc : On
 call :logo
-echo  Clearing log.tag* props set by Off ^(empty = platform default^)...
-:: Same capture and check as :offlogsuni.
-set "_lgok=0" & set "_lgfail=0" & set "_lgskip=0"
+set "_lgok=0" & set "_lgfail=0" & set "_lgskip=0" & set "_lgsame=0" & set "_lgnr=0"
+call :_prof_rec logtags_off _lgf
+set "_lgrec="
+if exist "!_lgf!" goto onlogsuni_rec
+:: No record (an older DCX's Off): only a property at S, the value Off writes, goes back to empty.
+echo  No record of what Logs Off changed on this phone ^(an older DCX did it^): the log.tag
+echo  properties at S go back to empty ^(the platform default^); other values stay as they are.
 setlocal DisableDelayedExpansion
-for /f "tokens=1 delims=:" %%a in ('adb shell getprop ^<nul ^| findstr "log.tag"') do (
+for /f "tokens=1,* delims=:" %%a in ('adb shell getprop ^<nul ^| findstr /l /c:"log.tag"') do (
     set "_lgraw=%%a"
+    set "_lgval=%%b"
+    rem The inner for drops the CR a legacy adb shell leaves at the end of the value.
+    for /f delims^=^ eol^= %%x in ("%%b") do set "_lgval=%%x"
     call :_lg_one CLEAR
 )
-endlocal & set "_lgok=%_lgok%" & set "_lgfail=%_lgfail%" & set "_lgskip=%_lgskip%"
+endlocal & set "_lgok=%_lgok%" & set "_lgfail=%_lgfail%" & set "_lgskip=%_lgskip%" & set "_lgsame=%_lgsame%" & set "_lgnr=%_lgnr%"
 call :_lg_report On
-if not "%_lgok%"=="0" echo  A reboot finishes restoring default log levels.
+if not "%_lgok%"=="0" echo  A reboot puts back the phone's own values of the ones that are not persist.*.
+goto onlogsuni_end
+
+:onlogsuni_rec
+echo  Putting back the log.tag values Logs Off changed on this phone...
+setlocal DisableDelayedExpansion
+for /f "usebackq tokens=1,* delims==" %%a in ("%_lgf%") do (
+    set "_lgraw=%%a"
+    set "_lgval=%%b"
+    call :_lg_one REST
+)
+endlocal & set "_lgok=%_lgok%" & set "_lgfail=%_lgfail%" & set "_lgskip=%_lgskip%" & set "_lgsame=%_lgsame%" & set "_lgnr=%_lgnr%"
+call :_lg_report On
+if "%_lgfail%"=="0" del "!_lgf!" >nul 2>&1
+
+:onlogsuni_end
 echo.
 echo Press Any Button To Go Back
 pause > nul
 goto nextpage
 
 :_lg_one
-:: Arg 1 = S for Off or CLEAR for On. _lgraw = the key of one getprop line, as the phone printed
-:: it, delayed expansion off. Counts into _lgok, _lgfail and _lgskip in the caller's scope.
+:: Arg 1 = S (Off), CLEAR (On with no record) or REST (On, from the record). _lgraw = the name and
+:: _lgval = the value, as getprop printed them ([name] and " [value]") or as the record holds them
+:: (name and value), delayed expansion off. Counts into _lgok, _lgfail, _lgskip, _lgsame (left as it
+:: is) and _lgnr (not recorded, so not changed) in the caller's scope. persist.log.tag and log.tag
+:: (Developer options' Logger buffer switch writes the first), persist.log.tag.snet_event_log (it
+:: keeps security events) and read-only ro.* are never changed.
 setlocal EnableDelayedExpansion
 if not defined _lgraw (endlocal & set /a _lgskip+=1 & exit /b)
 :: No space-stripping: a name with a space is not a property, and squeezing it sets another one.
@@ -6342,20 +9835,48 @@ set "_lgbad="
 if not defined _lgp set "_lgbad=1"
 if defined _lgp for /f "eol=. delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-:@" %%c in ("!_lgp!") do set "_lgbad=1"
 if defined _lgbad (endlocal & set /a _lgskip+=1 & exit /b)
-if /i "%~1"=="S" (adb shell setprop !_lgp! S <nul >nul 2>&1) else (adb shell setprop !_lgp! '' <nul >nul 2>&1)
+:: Only log.tag properties: the line matched may hold "log.tag" in another name or in a value.
+if not "!_lgp:~0,7!"=="log.tag" if not "!_lgp:~0,15!"=="persist.log.tag" (endlocal & exit /b)
+if /i "!_lgp!"=="persist.log.tag" (endlocal & set /a _lgsame+=1 & exit /b)
+if /i "!_lgp!"=="log.tag" (endlocal & set /a _lgsame+=1 & exit /b)
+if /i "!_lgp!"=="persist.log.tag.snet_event_log" (endlocal & set /a _lgsame+=1 & exit /b)
+if /i "!_lgp:~0,3!"=="ro." (endlocal & set /a _lgsame+=1 & exit /b)
+:: The value: getprop's " [I]" loses its brackets; it must be plain too, or the property is left.
+set "_lgv=!_lgval!"
+if not "%~1"=="REST" if defined _lgv set "_lgv=!_lgv:~2,-1!"
+if defined _lgv for /f "eol=. delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-" %%c in ("!_lgv!") do set "_lgbad=1"
+if defined _lgbad (endlocal & set /a _lgskip+=1 & exit /b)
+if "%~1"=="S" if /i "!_lgv!"=="S" (endlocal & set /a _lgsame+=1 & exit /b)
+if "%~1"=="CLEAR" if /i not "!_lgv!"=="S" (endlocal & set /a _lgsame+=1 & exit /b)
+:: The old value is recorded before the change, and a value that could not be recorded is not changed.
+if "%~1"=="S" (findstr /b /c:"!_lgp!=" <"!_lgrec!") >nul 2>&1 || (>>"!_lgrec!" echo !_lgp!=!_lgv!) 2>nul
+if "%~1"=="S" (findstr /b /c:"!_lgp!=" <"!_lgrec!") >nul 2>&1 || (endlocal & set /a _lgnr+=1 & exit /b)
+if "%~1"=="S" (adb shell setprop !_lgp! S <nul >nul 2>&1) else if "%~1"=="REST" (adb shell setprop !_lgp! '!_lgv!' <nul >nul 2>&1) else (adb shell setprop !_lgp! '' <nul >nul 2>&1)
 if errorlevel 1 (endlocal & set /a _lgfail+=1 & exit /b)
 endlocal & set /a _lgok+=1
 exit /b
 
 :_lg_report
 :: Arg 1 = Off or On. Reports what the loop did - nothing found is not done.
-if "%_lgok%%_lgfail%%_lgskip%"=="000" (
+if "%_lgok%%_lgfail%%_lgskip%%_lgnr%"=="0000" if not "%_lgsame%"=="0" (
+    echo  [%b%i%w%] Nothing to change: the %_lgsame% log.tag properties found are already as this
+    echo      step leaves them, or are ones DCX never changes.
+    exit /b
+)
+if "%_lgok%%_lgfail%%_lgskip%%_lgnr%"=="0000" (
     echo  [%y%WARN%w%] No log.tag properties were found - nothing was changed. If the phone
     echo         dropped, reconnect it and try again.
     exit /b
 )
-if "%_lgfail%"=="0" (echo  [%g%OK%w%] Logs %1: %_lgok% log.tag properties changed.) else (echo  [%y%WARN%w%] Logs %1: %_lgok% changed, %_lgfail% refused by the phone.)
-if not "%_lgskip%"=="0" echo         %_lgskip% skipped: not a plain property name, so not sent back to the phone.
+set "_lgw=1"
+if "%_lgfail%%_lgnr%"=="00" if not "%_lgok%"=="0" set "_lgw="
+if defined _lgw echo  [%y%WARN%w%] Logs %1: %_lgok% changed, %_lgfail% refused by the phone.
+if defined _lgw goto _lg_report_rest
+echo  [%g%OK%w%] Logs %1: %_lgok% log.tag properties changed.
+
+:_lg_report_rest
+if not "%_lgnr%"=="0" echo         %_lgnr% left as they are: dcx_profiles could not record their old values.
+if not "%_lgskip%"=="0" echo         %_lgskip% skipped: a name or value that is not plain, so not sent back to the phone.
 exit /b
 
 :logappsuser
@@ -6388,7 +9909,7 @@ echo Debug logging off ^(sent^) : %%a
 )
 echo.
 echo.
-echo Done , Press Any Button To Go Back
+echo Done, Press Any Button To Go Back
 pause > nul
 goto nextpage
 
@@ -6403,7 +9924,7 @@ echo Debug logging on ^(sent^) : %%a
 )
 echo.
 echo.
-echo Done , Press Any Button To Go Back
+echo Done, Press Any Button To Go Back
 pause > nul
 goto nextpage
 
@@ -6813,7 +10334,6 @@ adb shell cmd display ab-logging-disable <nul > nul 2>&1
 adb shell cmd display dwb-logging-disable <nul > nul 2>&1
 adb shell cmd display dmd-logging-disable <nul > nul 2>&1
 adb shell settings put global netstats_sample_enabled 0 <nul
-adb shell settings put global sqlite_compatibility_wal_flags legacy_compatibility_wal_enabled=false,wal_syncmode=OFF <nul
 adb shell settings put global foreground_service_starts_logging_enabled_uri false <nul
 adb shell settings put global activity_starts_logging_enabled_uri false <nul
 adb shell settings put global nene_log 0 <nul
@@ -6872,7 +10392,7 @@ adb shell logcat -c <nul
 adb shell logcat -G 64kb <nul
 adb shell wm tracing level critical <nul > nul 2>&1
 adb shell wm tracing size 1 <nul > nul 2>&1
-echo Done , Press Any Button To Go Back
+echo Done, Press Any Button To Go Back
 pause > nul
 goto Battery
 
@@ -7001,6 +10521,7 @@ adb shell device_config put on_device_personalization fcp_enable_client_error_lo
 :: Off pins these persistent settings and they survive reboot, so they are deleted here.
 :: Do not touch DeviceConfig server sync here: it belongs to Tweaks.
 adb shell settings delete global looper_stats <nul > nul 2>&1
+:: Only an older Logs Off wrote this one (wal_syncmode=OFF: no fsync for app databases on Android 9).
 adb shell settings delete global sqlite_compatibility_wal_flags <nul > nul 2>&1
 adb shell settings delete global autofill_logging_level <nul > nul 2>&1
 adb shell device_config put on_device_personalization odp_background_jobs_logging_enabled true <nul > nul 2>&1
@@ -7011,7 +10532,7 @@ echo [%r%^^!%w%] Please Restart Device To Finish The Process
 echo.
 echo.
 timeout /t 2 /nobreak > nul
-echo Done , Press Any Button To Go Back
+echo Done, Press Any Button To Go Back
 pause > nul
 goto Battery
 
@@ -7572,10 +11093,7 @@ call :logo
 echo          ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓
 call :_uptime
 if defined _upt echo           [%g%+%w%]Uptime: !_upt!
-set "cpucheck=N/A"
-for /f "tokens=2 delims=:" %%i in ('adb shell dumpsys cpuinfo ^<nul 2^>nul ^| findstr /C:"Load:"') do set "cpucheck=%%i"
-for /f "delims=" %%a in ("!cpucheck!") do set "cpucheck=%%a"
-echo           [%g%+%w%]!cpucheck! LOAD
+call :_cpu_line
 echo          ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 echo.
 echo.
@@ -7593,7 +11111,9 @@ echo                                     %r%[%w%11%r%]%w% Back
 
 :Gaming_ask
 :: Re-ask without redrawing, so a phantom empty read does not re-run the probes.
+if defined _AN call :_anim_go
 set "game=" & set /p game="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin game || goto dcx_noinput
 if not defined game goto Gaming_ask
 if "!game!"=="1" goto gms
@@ -7610,7 +11130,8 @@ if "!game!"=="11" goto menu
 goto Gaming_ask
 :: ===================================================================
 :: Display Scaler - wm size / wm density: no root, persists across reboot, reversible.
-:: Density scales with resolution so UI size stays the same; presets use the physical panel.
+:: Density scales with resolution so UI size stays the same; presets use the physical panel and the
+:: density in force there: Android's own Display size is a density override, which they keep.
 :: ===================================================================
 :dispscaler
 cls
@@ -7635,13 +11156,25 @@ if not defined PD goto dispscaler_err
 set "_dsbad="
 for /f "eol=0 delims=0123456789" %%c in ("!PW!!PH!!PD!") do set "_dsbad=1"
 if defined _dsbad goto dispscaler_err
-set /a W85=PW*85/100, H85=PH*85/100, D85=PD*85/100
-set /a W75=PW*75/100, H75=PH*75/100, D75=PD*75/100
-set /a W67=PW*67/100, H67=PH*67/100, D67=PD*67/100
-set /a W50=PW*50/100, H50=PH*50/100, D50=PD*50/100
+:: BD = the density that gives today's UI size at the native width: the override density, carried
+:: to native width when a size override is active too; the physical density when there is none.
+set "BD=%PD%" & set "_dsov=" & set "_dsow="
+if defined OVRD set "_dsov=!OVRD: =!"
+if defined _dsov for /f "eol=0 delims=0123456789" %%c in ("!_dsov!") do set "_dsov="
+if defined OVR for /f "tokens=1 delims=x " %%a in ("!OVR!") do set "_dsow=%%a"
+if defined _dsow for /f "eol=0 delims=0123456789" %%c in ("!_dsow!") do set "_dsow="
+if "!_dsow!"=="0" set "_dsow="
+if defined _dsov if not defined OVR set "BD=!_dsov!"
+if defined _dsov if defined _dsow set /a BD=_dsov*PW/_dsow
+set /a W85=PW*85/100, H85=PH*85/100, D85=BD*85/100
+set /a W75=PW*75/100, H75=PH*75/100, D75=BD*75/100
+set /a W67=PW*67/100, H67=PH*67/100, D67=BD*67/100
+set /a W50=PW*50/100, H50=PH*50/100, D50=BD*50/100
 echo.
 echo  Native : %g%%PW%x%PH%%w% @ %g%%PD% dpi%w%   (the panel's real resolution)
 if defined OVR echo  Active override :%gold%!OVR!%w% /%gold%!OVRD!%w% dpi
+if defined OVRD if not defined OVR echo  Active density override :%gold%!OVRD!%w% dpi   ^(Android's Display size^)
+if not "%BD%"=="%PD%" echo  The presets keep today's UI size: they scale from %BD% dpi at native resolution.
 echo.
 echo  Lowering the render resolution gives games more GPU headroom and
 echo  saves battery. Density is scaled to match, so the UI keeps the same
@@ -7945,6 +11478,7 @@ cls
 title Display Scaler : reset
 call :logo
 echo  Restoring the panel's native resolution and density...
+echo  This also resets Android's own Display size setting, which is a density override.
 call :_act_reset
 adb shell wm size reset <nul
 call :_act_rc !errorlevel! "wm size reset"
@@ -8406,8 +11940,8 @@ echo  Safe subset only disables ads/telemetry-adjacent packages and keeps GMS ru
 echo.
 echo [%r%1%w%] Disable GMS entirely ^(dangerous^)
 echo [%r%2%w%] Enable GMS ^(undo full Off^)
-echo [%g%3%w%] Safe subset Off - ads/telemetry packages only
-echo [%g%4%w%] Safe subset On  - re-enable those packages
+echo [%g%3%w%] Safe subset Off - ads and telemetry packages only
+echo [%g%4%w%] Safe subset On  - re-enable the ones Off disabled
 echo [%r%5%w%] Back
 set "toggle=" & set /p toggle="Choose An Option >> "
 call :_noin toggle || goto dcx_noinput
@@ -8495,32 +12029,46 @@ echo Press Any Button To Go Back
 pause > nul
 goto Gaming
 :: ===================================================================
-:: GMS safe subset - ads/telemetry packages only, if installed; gms itself stays enabled.
+:: GMS safe subset - ads/telemetry packages only, if installed; gms itself stays enabled. Off keeps
+:: a record per phone of what it disabled, so On re-enables only that, never an app the phone maker
+:: or the user had disabled before. Device Health Services (apps.turbo, battery estimates) and
+:: Private Compute Services (as.oss, Live Caption and Now Playing updates) are features: not in it.
 :: ===================================================================
 :gms_safe_off
 cls
 title GMS safe subset : Off
 call :logo
 echo.
-echo  Will disable-user these packages if installed ^(Play Services stays up^):
-echo    adservices.api, as.oss, mainline.telemetry, mainline.adservices,
-echo    federatedcompute, partnersetup, feedback, apps.turbo
+echo  Will disable-user these packages if installed and enabled ^(Play Services stays up^):
+echo    adservices.api, mainline.telemetry, mainline.adservices, federatedcompute,
+echo    partnersetup, feedback
+echo  A package that is disabled already is left so, and On will leave it so too.
 echo.
 echo  [%g%Y%w%] Disable them now    [%g%N%w%] Cancel
 :: Ctrl+C makes choice return 0; treat it as No.
 choice /c:YN /n >nul
 if errorlevel 2 goto gms
 if not errorlevel 1 goto gms
+if not exist "!PROFDIR!\" md "!PROFDIR!" >nul 2>&1
+call :_prof_rec gms_subset_off _gmsf
 call :_act_reset
+set "_gmsdis=0"
 call :_gms_safe_one disable-user com.google.android.adservices.api
-call :_gms_safe_one disable-user com.google.android.as.oss
 call :_gms_safe_one disable-user com.google.mainline.telemetry
 call :_gms_safe_one disable-user com.google.mainline.adservices
 call :_gms_safe_one disable-user com.google.android.federatedcompute
 call :_gms_safe_one disable-user com.google.android.partnersetup
 call :_gms_safe_one disable-user com.google.android.feedback
-call :_gms_safe_one disable-user com.google.android.apps.turbo
+:: Every installed one disabled already: the phone answered every list, so not "nothing verified".
+if not "%DCX_VOK%%DCX_VFAIL%"=="00" goto gms_safe_off_sum
+if "%_gmsdis%"=="0" goto gms_safe_off_sum
+echo  [%b%i%w%] Every package of the subset that is installed is disabled already - nothing to do.
+goto gms_safe_off_end
+
+:gms_safe_off_sum
 call :_act_summary
+
+:gms_safe_off_end
 echo.
 echo  Play Services ^(com.google.android.gms^) was not touched.
 pause >nul
@@ -8531,30 +12079,71 @@ cls
 title GMS safe subset : On
 call :logo
 echo.
-echo  Re-enabling the safe-subset packages if present...
-echo.
+call :_prof_rec gms_subset_off _gmsf
 call :_act_reset
-call :_gms_safe_one enable com.google.android.adservices.api
-call :_gms_safe_one enable com.google.android.as.oss
-call :_gms_safe_one enable com.google.mainline.telemetry
-call :_gms_safe_one enable com.google.mainline.adservices
-call :_gms_safe_one enable com.google.android.federatedcompute
-call :_gms_safe_one enable com.google.android.partnersetup
-call :_gms_safe_one enable com.google.android.feedback
-call :_gms_safe_one enable com.google.android.apps.turbo
+if exist "!_gmsf!" goto gms_safe_on_rec
+:: No record: an older DCX's Off, which also took as.oss and apps.turbo. Only a disabled one is enabled.
+echo  No record of what Safe subset Off disabled on this phone ^(an older DCX did it^): each
+echo  package of the subset that is disabled now is enabled again.
+echo.
+for %%p in (com.google.android.adservices.api com.google.android.as.oss com.google.mainline.telemetry com.google.mainline.adservices com.google.android.federatedcompute com.google.android.partnersetup com.google.android.feedback com.google.android.apps.turbo) do call :_gms_safe_reon %%p
 call :_act_summary
 pause >nul
 goto gms
 
+:gms_safe_on_rec
+echo  Re-enabling the packages Safe subset Off disabled on this phone...
+echo.
+for /f "usebackq delims=" %%p in ("!_gmsf!") do (
+    set "_gmp=%%p"
+    call :_gms_safe_rec
+)
+call :_act_summary
+if "%DCX_VFAIL%"=="0" del "!_gmsf!" >nul 2>&1
+pause >nul
+goto gms
+
+:_gms_safe_rec
+:: _gmp = one line of the record; only a plain package name goes on to the phone.
+set "_PKGCHK=!_gmp!"
+call :_pkg_ok || exit /b 0
+call :_gms_safe_one enable !_gmp!
+exit /b
+
+:_gms_safe_reon
+:: %1 = a subset package: enabled again only when the phone lists it as disabled.
+call :_pkg_installed %~1 -d
+if errorlevel 2 (echo  [%r%FAIL%w%] enable %~1 - the phone did not answer the package list& set /a DCX_VFAIL+=1& exit /b 1)
+if errorlevel 1 (echo  skip  %~1 ^(not disabled^)& exit /b 0)
+call :_gms_safe_one enable %~1
+exit /b
+
 :_gms_safe_one
 :: %1 = disable-user ^| enable    %2 = package
-:: A phone that did not answer the list is a failure, not "not installed".
+:: A phone that did not answer the list is a failure, not "not installed". Off leaves a package that
+:: is disabled already, and adds each one it disables to the record _gmsf.
 call :_pkg_installed %~2
 if errorlevel 2 goto _gms_safe_noans
 if errorlevel 1 (
     echo  skip  %~2 ^(not installed^)
     exit /b 0
 )
+if /i "%~1"=="enable" goto _gms_safe_do
+call :_pkg_installed %~2 -d
+if errorlevel 2 goto _gms_safe_noans
+if errorlevel 1 goto _gms_safe_do
+echo  skip  %~2 ^(disabled already, so On leaves it so^)
+set /a _gmsdis+=1
+exit /b 0
+
+:_gms_safe_do
+:: Off records the package before it disables it: one that could not be recorded is left alone,
+:: since On would not know to enable it again.
+if /i "%~1"=="enable" goto _gms_safe_go
+(findstr /x /c:"%~2" <"!_gmsf!") >nul 2>&1 || (>>"!_gmsf!" echo %~2) 2>nul
+(findstr /x /c:"%~2" <"!_gmsf!") >nul 2>&1 || (echo  [%r%FAIL%w%] %~2 not disabled: dcx_profiles could not record it& set /a DCX_VFAIL+=1& exit /b 1)
+
+:_gms_safe_go
 if /i "%~1"=="enable" (
     adb shell pm enable --user 0 %~2 <nul >nul 2>&1
 ) else (
@@ -8569,13 +12158,23 @@ echo  [%g%OK%w%] %~1 %~2
 set /a DCX_VOK+=1
 exit /b 0
 
+:_prof_rec
+:: %1 = a record's name, %2 = the variable to set: its file in dcx_profiles, one per phone (by the
+:: phone's own serial when it reports one, so USB and Wi-Fi share it).
+call :_phone_sn
+if defined _psn (set "%~2=!PROFDIR!\%~1_!_psn!.txt") else (set "%~2=!PROFDIR!\%~1.txt")
+exit /b 0
+
 :_pkg_installed
 :: %1 package, %2 optional pm list filter (-d, -e). errorlevel 0 listed, 1 not listed, 2 the phone
 :: did not answer. The list ends with a marker: a pipe hides adb's failure, and an empty list is
 :: not "not installed". find /v turns LF-only output into CRLF lines, which findstr /x needs.
-adb shell "pm list packages %~2 && echo _DCXEND" <nul 2>nul | find /v "" >"!DCX_TMP!\pkchk.txt"
-findstr /c:"_DCXEND" "!DCX_TMP!\pkchk.txt" >nul 2>&1 || exit /b 2
-findstr /x /c:"package:%~1" "!DCX_TMP!\pkchk.txt" >nul 2>&1 || exit /b 1
+:: --user 0: on Android 13+ a bare list merges every user, so an app only in a work profile or a
+:: Second Space would read as installed here.
+adb shell "pm list packages --user 0 %~2 && echo _DCXEND" <nul >"!DCX_TMP!\pkchk.txt.raw" 2>nul
+find /v "" <"!DCX_TMP!\pkchk.txt.raw" >"!DCX_TMP!\pkchk.txt" 2>nul
+(findstr /c:"_DCXEND" <"!DCX_TMP!\pkchk.txt") >nul 2>&1 || exit /b 2
+(findstr /x /c:"package:%~1" <"!DCX_TMP!\pkchk.txt") >nul 2>&1 || exit /b 1
 exit /b 0
 
 :_gms_safe_noans
@@ -8607,10 +12206,10 @@ goto thermal
 :settingthermal
 @echo off
 cls
-echo Put A Number Between 0 To 6 To Change
+echo Put A Number Between 0 To 7 To Change
 echo How Thermal Service Work^^!
 echo.
-echo  0 = NONE     (no throttling)
+echo  0 = NONE     (the status reported - the hardware still throttles as it must)
 echo  1 = LIGHT
 echo  2 = MODERATE
 echo  3 = SEVERE
@@ -8624,7 +12223,7 @@ call :_noin kb || goto dcx_noinput
 set "valid=0"
 for %%v in (0 1 2 3 4 5 6 7) do if "!kb!"=="%%v" set "valid=1"
 if "%valid%"=="0" (
-    echo [%r%^^!%w%] Invalid value. Must be a number between 0 and 6.
+    echo [%r%^^!%w%] Invalid value. Must be a number between 0 and 7.
     timeout /t 2 /nobreak > nul
     goto thermal
 )
@@ -8745,7 +12344,8 @@ goto perfmon
 echo.
 call :_pm_fg
 echo  Keep the phone's screen on with the game open: DCX checks the frame statistics next.
-if defined _pmfg echo  Foreground app: %g%!_pmfg!%w% - Enter measures it, or type a package ^(0 = back^).
+if defined _pmfg echo  Foreground app: %g%!_pmfg!%w%
+if defined _pmfg echo  Enter measures it, or type a package ^(0 = back^).
 if not defined _pmfg echo  No foreground app found. Type the game's package name ^(Enter = back^).
 echo  Part of a name works too, such as pubg: DCX lists the apps that match.
 
@@ -8783,7 +12383,7 @@ if defined _pmtsw goto perfmon_confirm_on
 if defined _pmtsq goto perfmon_confirm_q
 echo  SurfaceFlinger's frame statistics are off on this phone. DCX turns them on for
 echo  this run and off again when you stop. If DCX is closed mid-run, the next visit
-echo  to this screen turns them off.
+echo  to this screen asks whether to turn them off.
 goto perfmon_confirm_ask
 
 :perfmon_confirm_q
@@ -8812,8 +12412,8 @@ if not errorlevel 1 goto perfmon
 call :_act_reset
 if defined _pmtsw goto perfmon_go
 :: No marker, no run: the marker lets the next visit turn the statistics off after a cut-off run.
-adb shell setprop debug.dcx.perfmon 1 <nul >nul 2>&1
-call :_prop_verify debug.dcx.perfmon 1 || goto perfmon_nomark
+adb shell setprop debug.dcx.perfmon !DCX_SID! <nul >nul 2>&1
+call :_prop_verify debug.dcx.perfmon !DCX_SID! || goto perfmon_nomark
 
 :perfmon_go
 adb shell dumpsys SurfaceFlinger --timestats -clear -enable <nul >nul 2>&1
@@ -8831,7 +12431,8 @@ set "_pmMx0=" & set "_pmMx1=" & set "_pmMx3=" & set "_pmMxb="
 set "_pmhrok="
 if !SDK! GEQ 35 set "_pmhrok=1"
 echo.
-echo  %m%Monitoring%w% !_pmpkg! - play now.   %g%Q%w% stop and report   %g%R%w% clear a thermal override
+echo  %m%Monitoring%w% !_pmpkg! - play now.
+echo  %g%Q%w% stop and report   %g%R%w% clear a thermal override
 echo  Hottest sensor of each kind in C. cool = CPU level / GPU level / devices throttling.
 echo  * = the status is pinned by an override, not the phone's real one.
 echo.
@@ -8958,13 +12559,32 @@ pause >nul
 goto perfmon
 
 :_pm_stale
-:: debug.dcx.perfmon=1: a run DCX started was cut off with the statistics on. A reboot clears both.
+:: debug.dcx.perfmon = the window id (DCX_SID) of a run that turned the statistics on; an older DCX
+:: wrote 1. This window's id or 1: that run was cut off, so clean up. Another id may be a run another
+:: DCX window on this phone is making now, so that is asked first. A reboot clears both.
 setlocal DisableDelayedExpansion
 set "_mk="
-for /f "delims=" %%v in ('adb shell getprop debug.dcx.perfmon 2^>nul ^<nul') do for /f "delims=" %%w in ("%%v") do if "%%w"=="1" set "_mk=1"
+for /f "delims=" %%v in ('adb shell getprop debug.dcx.perfmon 2^>nul ^<nul') do for /f "delims=" %%w in ("%%v") do set "_mk=%%w"
 endlocal & set "_pmmk=%_mk%"
 if not defined _pmmk exit /b
+set "_pmbad="
+for /f "eol=0 delims=0123456789" %%c in ("!_pmmk!") do set "_pmbad=1"
+if defined _pmbad exit /b
+if "!_pmmk!"=="1" goto _pm_stale_cut
+if "!_pmmk!"=="!DCX_SID!" goto _pm_stale_cut
+echo  [%y%?%w%] SurfaceFlinger's frame statistics are on, started by another DCX window ^(id !_pmmk!^):
+echo      it may be measuring right now. Turning them off ends that run's numbers.
+echo    [Y] Turn them off    [N] Leave them on
+:: Ctrl+C makes choice return 0; treat it as No.
+choice /c:YN /n >nul
+if errorlevel 2 exit /b
+if not errorlevel 1 exit /b
+goto _pm_stale_do
+
+:_pm_stale_cut
 echo  [%b%i%w%] An earlier run was cut off and left SurfaceFlinger's frame statistics on.
+
+:_pm_stale_do
 call :_act_reset
 call :_pm_off
 call :_act_summary
@@ -9220,8 +12840,8 @@ set "_pmcl=!_pmcl:~0,20!"
 set "_pmch=-"
 if defined _pmhrseen set "_pmch=n/a"
 if defined _pmhr call :_pm_hrpct
-if not defined _pmhal if not defined _pmhaln if defined _pmtz (set "_pmhaln=1" & echo   [%b%i%w%] The phone's thermal HAL reports nothing: CPU, GPU and skin come from the kernel's thermal zones.)
-if not defined _pmhal if not defined _pmhaln (set "_pmhaln=1" & echo   [%b%i%w%] The phone's thermal HAL reports nothing ^(not ready^): only the battery temperature can be shown.)
+if not defined _pmhal if not defined _pmhaln if defined _pmtz (set "_pmhaln=1" & echo   [%b%i%w%] No thermal HAL: CPU, GPU and skin come from the kernel's thermal zones.)
+if not defined _pmhal if not defined _pmhaln (set "_pmhaln=1" & echo   [%b%i%w%] No thermal HAL ^(not ready^): only the battery temperature can be shown.)
 echo   !_pme!!_pmsc!!_pmsn!%w%!_pmc0!!_pmc1!!_pmc3!!_pmcb!!_pmcl!!_pmch!
 exit /b
 
@@ -9410,7 +13030,7 @@ set "_pmc0=!_pmc0: =!" & set "_pmc3=!_pmc3: =!"
 :: A failed redirection skips the echo and its && but leaves errorlevel alone, so test a flag;
 :: the block keeps cmd's own error line off the screen.
 set "_pmhw="
-(>>"!_pmhf!" echo !date! !time:~0,5!  !_pmfi!.!_pmff! fps  18ms+ !_pmp18i!.!_pmp18f!%%  35ms+ !_pmp35i!.!_pmp35f!%%  !_pmrztop! Hz  !_pmwst!  CPU/skin !_pmc0!/!_pmc3!  !_pmdurt!) 2>nul && set "_pmhw=1"
+(>>"!_pmhf!" echo !date! !time:~0,5! !_pmfi!.!_pmff! fps 18ms+ !_pmp18i!.!_pmp18f!%% 35ms+ !_pmp35i!.!_pmp35f!%% !_pmrztop! Hz !_pmwst! !_pmc0!/!_pmc3!C !_pmdurt!) 2>nul && set "_pmhw=1"
 if not defined _pmhw echo  [%y%WARN%w%] Could not write the run history to !_pmhf!
 if not defined _pmhw set /a DCX_VFAIL+=1
 if not defined _pmhw exit /b
@@ -9437,6 +13057,10 @@ title Toggle Package Verifier
 echo.
 echo.
 echo Toggle Your Package Verifier Here
+echo.
+echo  Writes global package_verifier_enable. Android 10 and older check it before an install; from
+echo  Android 11 Android itself no longer reads it, and whether Play Protect does is not known. The
+echo  command library's Installing apps group has the adb-install scan switch that Android does read.
 echo.
 echo [%r%1%w%] Off
 echo [%r%2%w%] On
@@ -9656,7 +13280,7 @@ echo.
 if %SDK% GEQ 34 goto gm_show14
 if "%SDK%"=="33" goto gm_show13
 adb shell dumpsys platform_compat <nul >"!DCX_TMP!\gm_cfg.txt" 2>&1
-findstr /l /c:"ChangeId(" "!DCX_TMP!\gm_cfg.txt" >nul 2>&1 || goto gm_show12_none
+(findstr /l /c:"ChangeId(" <"!DCX_TMP!\gm_cfg.txt") >nul 2>&1 || goto gm_show12_none
 set "_gm_now=100"
 call :_gm_cc12 168419799 true || goto gm_show12_out
 set "_gm_now="
@@ -9754,7 +13378,7 @@ set /a DCX_VOK+=1
 :: 14 and early 15 builds keep a "set" for a non-game; later builds refuse this reset.
 adb shell cmd game reset !_GM_PKG! <nul >"!DCX_TMP!\gm_out.txt" 2>&1
 set "_gm_rc=!errorlevel!"
-findstr /l /c:" is not of game type" "!DCX_TMP!\gm_out.txt" >nul 2>&1 && goto gm_reset_end
+(findstr /l /c:" is not of game type" <"!DCX_TMP!\gm_out.txt") >nul 2>&1 && goto gm_reset_end
 call :_act_rc !_gm_rc! "stored custom config removed"
 if errorlevel 1 call :_gm_msg
 goto gm_reset_end
@@ -9832,8 +13456,8 @@ exit /b 0
 :_gm_isgame13
 :: dumpsys game prints a line for every installed game and for nothing else.
 adb shell "dumpsys game | grep -qxF ' No intervention found for package !_GM_PKG!' && echo _DCXG; dumpsys game | grep -qF '[Name:!_GM_PKG! Modes:' && echo _DCXG; echo _DCXRD" <nul >"!DCX_TMP!\gm_game.txt" 2>nul
-findstr /b /l /c:"_DCXRD" "!DCX_TMP!\gm_game.txt" >nul 2>&1 || exit /b 2
-findstr /b /l /c:"_DCXG" "!DCX_TMP!\gm_game.txt" >nul 2>&1 || exit /b 1
+(findstr /b /l /c:"_DCXRD" <"!DCX_TMP!\gm_game.txt") >nul 2>&1 || exit /b 2
+(findstr /b /l /c:"_DCXG" <"!DCX_TMP!\gm_game.txt") >nul 2>&1 || exit /b 1
 exit /b 0
 
 :_gm_readmode
@@ -9842,9 +13466,9 @@ set "_GM_MODE="
 if %SDK% LSS 34 exit /b 1
 adb shell cmd game list-modes !_GM_PKG! <nul >"!DCX_TMP!\gm_modes.txt" 2>&1
 for %%m in (standard performance battery custom unsupported) do (
-    findstr /l /c:" current mode: %%m," "!DCX_TMP!\gm_modes.txt" >nul 2>&1 && set "_GM_MODE=%%m"
+    (findstr /l /c:" current mode: %%m," <"!DCX_TMP!\gm_modes.txt") >nul 2>&1 && set "_GM_MODE=%%m"
 )
-findstr /l /c:" is not of game type" "!DCX_TMP!\gm_modes.txt" >nul 2>&1 && set "_GM_MODE=unsupported"
+(findstr /l /c:" is not of game type" <"!DCX_TMP!\gm_modes.txt") >nul 2>&1 && set "_GM_MODE=unsupported"
 if not defined _GM_MODE exit /b 1
 exit /b 0
 
@@ -9878,7 +13502,7 @@ if %SDK% GEQ 34 (set "_gm_mn=4" & set "_gm_lc=list-configs") else (set "_gm_mn=2
 if "!_gm_scl!"=="disable" if %SDK% GEQ 34 set "_gm_sre=-1\.0"
 if "!_gm_scl!"=="disable" if %SDK% LSS 34 set "_gm_sre=1\.0"
 adb shell cmd game !_gm_lc! !_GM_PKG! <nul >"!DCX_TMP!\gm_cfg.txt" 2>&1
-findstr /r /c:"\[Game Mode:!_gm_mn!,Scaling:!_gm_sre!,Use Angle:[a-z]*,Fps:!_gm_fre!" "!DCX_TMP!\gm_cfg.txt" >nul 2>&1
+(findstr /r /c:"\[Game Mode:!_gm_mn!,Scaling:!_gm_sre!,Use Angle:[a-z]*,Fps:!_gm_fre!" <"!DCX_TMP!\gm_cfg.txt") >nul 2>&1
 if errorlevel 1 goto _gm_rbcfg_bad
 echo [%g%+%w%] Android reports scale !_gm_pct!%% and FPS cap !_gm_fpl! for !_GM_PKG!.
 set /a DCX_VOK+=1
@@ -9925,7 +13549,7 @@ exit /b
 
 :_gm_cc12
 :: %1 = change id, %2 = true/false. errorlevel 0 if gm_cfg.txt shows that override for _GM_PKG.
-findstr /r /c:"ChangeId(%~1;.*[{ ]!_GM_PKG:.=\.!=%~2[,}]" "!DCX_TMP!\gm_cfg.txt" >nul 2>&1
+(findstr /r /c:"ChangeId(%~1;.*[{ ]!_GM_PKG:.=\.!=%~2[,}]" <"!DCX_TMP!\gm_cfg.txt") >nul 2>&1
 if errorlevel 1 exit /b 1
 exit /b 0
 
@@ -9960,7 +13584,7 @@ exit /b
 :: 12-13: deletes the game_overlay entry only if DCX wrote it (",dcx=1", or the old "mode=1").
 set "_gm_mine="
 adb shell device_config get game_overlay !_GM_PKG! <nul >"!DCX_TMP!\gm_dc.txt" 2>nul
-findstr /l /c:",dcx=1" "!DCX_TMP!\gm_dc.txt" >nul 2>&1 && set "_gm_mine=1"
+(findstr /l /c:",dcx=1" <"!DCX_TMP!\gm_dc.txt") >nul 2>&1 && set "_gm_mine=1"
 for /f "usebackq delims=" %%v in ("!DCX_TMP!\gm_dc.txt") do (
     setlocal DisableDelayedExpansion
     set "_gmd="
@@ -10308,7 +13932,7 @@ title App Manager
 call :logo
 echo                            %b%[%w% App Manager %b%]%w%
 echo.
-echo   Background control + debloat. Every action here is reversible.
+echo   Background control + debloat. Debloat says before each removal how the app can come back.
 echo.
 echo                 %g%[%w%1%g%]%w% Restrict app background (Android's Restricted mode)
 echo                 %g%[%w%2%g%]%w% Allow app background (revert)
@@ -10317,7 +13941,9 @@ echo                 %g%[%w%4%g%]%w% Debloat - suggested bloatware (auto-detect 
 echo                 %g%[%w%5%g%]%w% List installed packages (to Notepad)
 echo                 %g%[%w%6%g%]%w% Restore a removed app
 echo                 %g%[%w%7%g%]%w% Back
+if defined _AN call :_anim_go
 set "am=" & set /p am="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin am || goto dcx_noinput
 if "!am!"=="1" goto appmgr_restrict
 if "!am!"=="2" goto appmgr_allow
@@ -10393,15 +14019,16 @@ if errorlevel 1 (
 set "ACK_PKG=!pkg!" & set "ACK_RET=appmgr" & set "_ac_want=A"
 goto appcheck_direct
 :: ===================================================================
-:: Debloat - pm uninstall -k --user 0 keeps data; known bootloop packages are hard-blocked.
+:: Debloat - pm uninstall -k --user 0 keeps data; known bootloop packages are hard-blocked. Only a
+:: system app stays in /system to be restored: any other app is uninstalled, and the screen says so.
 :: ===================================================================
 :appmgr_debloat_input
 cls
 title Debloat by Package
 call :logo
-echo  %r%Removes an app for the current user%w% (pm uninstall -k --user 0).
-echo  Data is kept (-k) and it's reversible via Restore or a factory
-echo  reset, but removing a critical package can cause a bootloop.
+echo  %r%Removes an app for the current user%w% (pm uninstall -k --user 0). Data is kept (-k).
+echo  A system app comes back through Restore or a factory reset; any other app is uninstalled,
+echo  and DCX says which it is before you confirm. Removing a critical package can cause a bootloop.
 echo.
 echo  %y%Only remove apps you recognise.%w% Never remove system UI, phone,
 echo  or anything you can't identify. On Transsion (Tecno/Infinix) phones
@@ -10419,6 +14046,7 @@ call :_pkg_ok || (
 )
 set "BLOCKED=0"
 for %%c in (com.android.systemui com.hoffnung com.android.phone com.android.settings com.miui.daemon com.android.systemui.plugins com.android.providers.telephony com.huawei.hwid com.huawei.android.pushagent com.huawei.hwasm com.huawei.android.hwouc com.huawei.systemserver) do if /i "!pkg!"=="%%c" set "BLOCKED=1"
+for %%c in (android com.android.providers.settings com.android.permissioncontroller com.google.android.permissioncontroller com.xiaomi.finddevice com.miui.securitycenter) do if /i "!pkg!"=="%%c" set "BLOCKED=1"
 if "%BLOCKED%"=="1" (
     echo [%r%BLOCKED%w%] "!pkg!" is a critical package and will not be removed.
     pause >nul
@@ -10435,9 +14063,19 @@ if errorlevel 1 (
     pause >nul
     goto appmgr_debloat_input
 )
+set "_amsys="
+adb shell "pm list packages -s --user 0 && echo _DCXEND" <nul 2>nul | find /v "" >"!DCX_TMP!\pksys.txt"
+(findstr /c:"_DCXEND" <"!DCX_TMP!\pksys.txt") >nul 2>&1 || goto appmgr_debloat_noans
+(findstr /x /c:"package:!pkg!" <"!DCX_TMP!\pksys.txt") >nul 2>&1 && set "_amsys=1"
+set "_amback=App Manager -> Restore, or a factory reset"
+if !SDK! GTR 0 if !SDK! LSS 26 set "_amback=a factory reset (Restore needs Android 8 or newer)"
 echo.
 echo  About to remove: !pkg!
-echo    [Y] Remove    [N] Cancel
+if defined _amsys echo  A system app: !_amback! brings it back.
+if not defined _amsys echo  %y%Not a system app: this uninstalls it. Restore and a factory reset cannot bring it%w%
+if not defined _amsys echo  %y%back, only its store can ^(its data is kept for that^).%w%
+if defined _amsys echo    [Y] Remove    [N] Cancel
+if not defined _amsys echo    [Y] Uninstall it    [N] Cancel
 :: Ctrl+C makes choice return 0; treat it as No.
 choice /c:YN /n >nul
 if errorlevel 2 goto appmgr
@@ -10446,17 +14084,30 @@ if not errorlevel 1 goto appmgr
 call :_act_reset
 call :_am_uninst !pkg!
 call :_act_summary
-if not "%DCX_VOK%"=="0" echo To bring it back: App Manager -^> Restore ^(or a factory reset^).
+if not "%DCX_VOK%"=="0" if defined _amsys echo To bring it back: !_amback!.
+if not "%DCX_VOK%"=="0" if not defined _amsys echo To bring it back: install it again from its store.
 pause >nul
 goto appmgr
+
+:appmgr_debloat_noans
+echo [%r%^^!%w%] The phone did not answer the package list - check the connection.
+pause >nul
+goto appmgr_debloat_input
 
 :appmgr_restore_input
 cls
 title Restore Removed App
 call :logo
-echo  Reinstalls an app removed with Debloat (pm install-existing).
-echo  Works as long as it was removed with -k and not fully wiped.
+echo  Reinstalls a system app removed with Debloat (cmd package install-existing). An app that
+echo  is not part of the system image is gone once removed: install it again from its store.
 echo.
+:: install-existing came with Android 8: pm and cmd package on 5-7.1 have no such command.
+if !SDK! GTR 0 if !SDK! LSS 26 (
+    echo  [%y%NOTE%w%] Android 7.1 and older have no command to put a removed app back. A factory
+    echo         reset brings back every removed system app.
+    pause >nul
+    goto appmgr
+)
 set "pkg=" & set /p pkg="Package name or part of one (blank = cancel) >> "
 call :_noin pkg || goto dcx_noinput
 if "!pkg!"=="" goto appmgr
@@ -10488,8 +14139,8 @@ goto appmgr
 cls
 title Installed Packages
 call :logo
-echo  [%g%1%w%] All packages
-echo  [%g%2%w%] User + updated apps only (-3) - usually where bloat lives
+echo  [%g%1%w%] All packages for this user
+echo  [%g%2%w%] Third-party apps only (-3): not system apps, nor their updates
 echo  [%g%3%w%] Back
 set "lp=" & set /p lp="Choose An Option >> "
 call :_noin lp || goto dcx_noinput
@@ -10501,10 +14152,11 @@ if not "!lp!"=="1" if not "!lp!"=="2" goto appmgr_listpkgs
 set "PKGLIST=!DCX_TMP!\installed_packages.txt"
 del "!PKGLIST!" > nul 2>&1
 :: find /v normalises adb's LF-only output so older Notepad builds do not show one long line.
-if "!lp!"=="1" adb shell pm list packages < nul 2>nul | find /v "" > "!PKGLIST!"
-if "!lp!"=="2" adb shell pm list packages -3 < nul 2>nul | find /v "" > "!PKGLIST!"
+:: --user 0: Android 13+ otherwise merges every user's packages (work profile, Second Space).
+if "!lp!"=="1" adb shell pm list packages --user 0 < nul 2>nul | find /v "" > "!PKGLIST!"
+if "!lp!"=="2" adb shell pm list packages -3 --user 0 < nul 2>nul | find /v "" > "!PKGLIST!"
 :: Require a real package line: an empty file still passes if exist; a missing one fails too.
-findstr /b /c:"package:" "!PKGLIST!" >nul 2>&1 || goto appmgr_listpkgs_none
+(findstr /b /c:"package:" <"!PKGLIST!") >nul 2>&1 || goto appmgr_listpkgs_none
 start "" notepad "!PKGLIST!"
 echo Opened in Notepad. Use these names with Restrict / Debloat.
 pause >nul
@@ -10522,32 +14174,17 @@ goto appmgr
 cls
 title Suggested Bloatware
 call :logo
-set "BRAND="
-for /f "delims=" %%i in ('adb shell getprop ro.product.brand 2^>nul ^<nul') do set "BRAND=%%i"
-set "MANU="
-for /f "delims=" %%i in ('adb shell getprop ro.product.manufacturer 2^>nul ^<nul') do set "MANU=%%i"
-:: Strip the trailing CR older adb builds add.
-if defined BRAND for /f "delims=" %%a in ("!BRAND!") do set "BRAND=%%a"
-if defined MANU for /f "delims=" %%a in ("!MANU!") do set "MANU=%%a"
 :: Per-window folder: a shared file let another DCX window swap in its phone's package list.
 set "PKGDUMP=!DCX_TMP!\pkgs.txt"
-echo  Detected brand: !BRAND!   manufacturer: !MANU!
+call :_brand_line
 echo.
 echo  These groups only remove well-documented, safe-to-remove apps that
 echo  are actually installed. Removal is for the current user (-k keeps
-echo  data) and reversible via Restore or a factory reset. Critical
+echo  data); the review says which ones can be brought back. Critical
 echo  packages (system UI, telephony, etc) are never listed.
 echo.
 echo                 %g%[%w%1%g%]%w% Facebook bloat (any brand)
 echo                 %g%[%w%2%g%]%w% Optional Google apps (YouTube, Drive, Meet...)
-set "BRANDCAT=0"
-:: Phone text: no percent expansion and no pipe to findstr - either lets cmd parse it as code.
-:: Substitution drops the word in any case, so a changed string is a match; later groups win.
-set "_bm=!BRAND! !MANU!"
-for %%k in (xiaomi redmi poco) do if not "!_bm:%%k=!"=="!_bm!" set "BRANDCAT=Xiaomi"
-for %%k in (tecno infinix itel transsion) do if not "!_bm:%%k=!"=="!_bm!" set "BRANDCAT=Transsion"
-for %%k in (samsung) do if not "!_bm:%%k=!"=="!_bm!" set "BRANDCAT=Samsung"
-for %%k in (huawei honor) do if not "!_bm:%%k=!"=="!_bm!" set "BRANDCAT=Huawei"
 if not "%BRANDCAT%"=="0" echo                 %g%[%w%3%g%]%w% %BRANDCAT% bloat
 echo                 %g%[%w%4%g%]%w% Back
 set "sg=" & set /p sg="Choose An Option >> "
@@ -10593,18 +14230,28 @@ title Debloat : review
 call :logo
 echo  %BLOATDESC%
 echo.
-:: A fresh list, ended by a marker: without it the phone did not answer, which is not "none".
-:: find /v turns LF-only output into CRLF so the whole-line /x match below works.
-adb shell "pm list packages && echo _DCXEND" < nul 2>nul | find /v "" > "!PKGDUMP!"
-findstr /c:"_DCXEND" "!PKGDUMP!" >nul 2>&1 || goto _remove_noans
+:: Fresh lists, each ended by a marker: without it the phone did not answer, which is not "none".
+:: find /v turns LF-only output into CRLF so the whole-line /x match below works. --user 0: Android
+:: 13+ otherwise merges every user, so an app removed here but kept in a Second Space came back.
+:: The system list tells a system app (Restore brings it back) from one that is uninstalled.
+adb shell "pm list packages --user 0 && echo _DCXEND" < nul 2>nul | find /v "" > "!PKGDUMP!"
+(findstr /c:"_DCXEND" <"!PKGDUMP!") >nul 2>&1 || goto _remove_noans
+adb shell "pm list packages -s --user 0 && echo _DCXEND" < nul 2>nul | find /v "" > "!PKGDUMP!.sys"
+(findstr /c:"_DCXEND" <"!PKGDUMP!.sys") >nul 2>&1 || goto _remove_noans
 echo  Installed packages from this group (these will be removed):
 echo.
 set "_found="
-set "_n=0"
+set "_n=0" & set "_nu=0"
 for %%p in (%BLOATSET%) do (
-    findstr /x /c:"package:%%p" "!PKGDUMP!" >nul
+    (findstr /x /c:"package:%%p" <"!PKGDUMP!") >nul
     if not errorlevel 1 (
-        echo     %%p
+        (findstr /x /c:"package:%%p" <"!PKGDUMP!.sys") >nul
+        if errorlevel 1 (
+            echo   * %%p
+            set /a _nu+=1
+        ) else (
+            echo     %%p
+        )
         set "_found=!_found! %%p"
         set /a _n+=1
     )
@@ -10615,8 +14262,13 @@ if "%_n%"=="0" (
     pause >nul
     goto appmgr_suggest
 )
-echo  Total: %_n% package(s). Removed for the current user only (-k keeps
-echo  data). Restore later via App Manager -^> Restore, or a factory reset.
+set "_amback=App Manager -> Restore, or a factory reset"
+if !SDK! GTR 0 if !SDK! LSS 26 set "_amback=a factory reset (Restore needs Android 8 or newer)"
+echo  Total: %_n% package(s), removed for the current user only ^(-k keeps their data^).
+if "%_nu%"=="0" echo  To bring them back later: !_amback!.
+if not "%_nu%"=="0" echo  The ones without * come back through !_amback!.
+if not "%_nu%"=="0" echo  %y%The ones with * are not system apps: they are uninstalled, and only their store can%w%
+if not "%_nu%"=="0" echo  %y%bring them back ^(their data is kept for that^).%w%
 echo.
 echo    [Y] Remove these now
 echo    [N] Cancel
@@ -10647,10 +14299,8 @@ echo    %g%[%w%1%g%]%w% Clock - show seconds
 echo    %g%[%w%2%g%]%w% Battery percent
 echo    %g%[%w%3%g%]%w% Icon blacklist - hide status bar icons
 echo    %g%[%w%4%g%]%w% Demo mode - clean bar for screenshots
-echo.
 echo   %d%Quick settings%w%
 echo    %g%[%w%5%g%]%w% Tile editor - add the tiles Android hides
-echo.
 echo   %d%System%w%
 echo    %g%[%w%6%g%]%w% Volume cap (safe media volume)
 echo    %g%[%w%7%g%]%w% Heads-up notifications
@@ -10660,7 +14310,6 @@ echo    %g%[%w%10%g%]%w% Stay awake while charging
 echo    %g%[%w%11%g%]%w% Night - dark theme / night light
 echo    %g%[%w%12%g%]%w% More device tweaks
 echo    %g%[%w%13%g%]%w% DeviceConfig server sync (advanced)
-echo.
 echo   %d%Undo / backups%w%
 if defined EXP_UNDO (
     echo    Session undo: !EXP_UNDO!
@@ -10677,9 +14326,10 @@ if exist "!BACKUPDIR!\dcx_last_backup.txt" (
     echo    Last backup: !_lb!
 )
 echo    %g%[%w%14%g%]%w% Undo / backups hub - open or run last undo
-echo.
 echo    %g%[%w%15%g%]%w% Back to main menu
+if defined _AN call :_anim_go
 set "tw=" & set /p tw="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin tw || goto dcx_noinput
 if not defined tw goto tweaks
 if "!tw!"=="1" goto tw_clock
@@ -10748,9 +14398,9 @@ set "ok=" & set /p ok="Run undo? (y = yes) >> "
 call :_noin ok || goto dcx_noinput
 if /i not "!ok!"=="y" goto tw_undo_hub
 echo.
-:: UNDOFILE is expanded by the child cmd, not pasted into this line.
+:: UNDOFILE is expanded by the child cmd, not pasted into this line; /d /v:off as in :restore.
 call :_retarget UNDOFILE
-cmd /c ""%%UNDOFILE%%" /nopause"
+cmd /d /v:off /s /c ""%%UNDOFILE%%" /nopause"
 set "_urc=%errorlevel%"
 set "DCX_RETARGET="
 echo.
@@ -10758,7 +14408,7 @@ echo  ----------------------------------------
 echo  Undo finished ^(exit code %_urc%^).
 :: Android 14+ without root can accept a device_config write and keep nothing, as Restore notes.
 set "_udcfg="
-if "%_urc%"=="0" if !SDK! GEQ 34 findstr /c:"DCX_CMD=device_config " "!UNDOFILE!" >nul 2>&1 && set "_udcfg=1"
+if "%_urc%"=="0" if !SDK! GEQ 34 (findstr /c:"DCX_CMD=device_config " <"!UNDOFILE!") >nul 2>&1 && set "_udcfg=1"
 if defined _udcfg echo  %y%Note:%w% Android 14+ without root can accept a device_config value without keeping it -
 if defined _udcfg echo  the count above is what the phone accepted, not what it kept.
 echo  Press any key to continue . . .
@@ -10838,7 +14488,7 @@ echo.
 :: Values come from the device: strip their quotes, then echo them inside quotes.
 set "cs="
 for /f "delims=" %%i in ('adb shell settings get secure clock_seconds 2^>nul ^<nul') do set "cs=%%i"
-if "!cs!"=="" set "cs=null"
+if "!cs!"=="" call :_sg_show secure clock_seconds cs
 set "cs=!cs:"=!"
 echo  clock_seconds (secure) = "!cs!"   (1 = seconds shown, 0/null = device default)
 echo  Applies live. Skinned OEM clocks (some OneUI) may ignore this key.
@@ -10863,7 +14513,7 @@ call :logo
 echo.
 set "bp="
 for /f "delims=" %%i in ('adb shell settings get system status_bar_show_battery_percent 2^>nul ^<nul') do set "bp=%%i"
-if "!bp!"=="" set "bp=null"
+if "!bp!"=="" call :_sg_show system status_bar_show_battery_percent bp
 set "bp=!bp:"=!"
 echo  status_bar_show_battery_percent (system) = "!bp!"   (1 = shown, 0/null = default)
 echo  Applies live on AOSP-based status bars; heavy OEM skins may override.
@@ -10892,7 +14542,7 @@ echo  gain tables (engineering menu) and needs root.
 echo.
 set "svs="
 for /f "delims=" %%i in ('adb shell settings get global audio_safe_volume_state 2^>nul ^<nul') do set "svs=%%i"
-if "!svs!"=="" set "svs=null"
+if "!svs!"=="" call :_sg_show global audio_safe_volume_state svs
 set "svs=!svs:"=!"
 set "svtxt=unknown value"
 if /i "!svs!"=="null" set "svtxt=not configured - system decides at boot"
@@ -10902,10 +14552,17 @@ if "!svs!"=="2" set "svtxt=inactive - cap off for the boot that reads this"
 if "!svs!"=="3" set "svtxt=active - cap enforced"
 echo  audio_safe_volume_state (global) = "!svs!"
 echo    !svtxt!
+:: get/set-sound-dose-value came with Android 14 QPR2: the first Android 14 builds lack them.
+:: A build without the command prints nothing and exits 0, so the end marker proves an answer:
+:: "no sound-dose command" is said only when the phone answered without a value.
+set "_svdose=" & set "_svans="
+if %SDK% GEQ 34 for /f "delims=" %%i in ('adb shell "cmd audio get-sound-dose-value && echo _DCXOK" 2^>nul ^<nul') do set "_svdl=%%i" & if "!_svdl:~0,6!"=="_DCXOK" (set "_svans=1") else if "!_svdl:~0,17!"=="Sound dose value:" set "_svdose=!_svdl!"
 if %SDK% GEQ 34 (
     echo.
     echo  Sound dose - the Android 14+ regime that replaces the cap where enabled:
-    for /f "delims=" %%i in ('adb shell cmd audio get-sound-dose-value 2^>nul ^<nul') do echo    %%i
+    if defined _svdose echo    !_svdose!
+    if not defined _svdose if defined _svans echo    this build has no sound-dose command ^(it came with an Android 14 update^)
+    if not defined _svdose if not defined _svans echo    ^(no answer^)
 )
 echo.
 echo  The state key is read ONCE at boot, and Android re-writes it to 3
@@ -10939,12 +14596,27 @@ if "%DCX_VFAIL%"=="0" echo  State set to 2 ^(inactive^). Takes effect at the NEX
 echo  Re-run this after each reboot if you want the cap to stay off.
 set "rb=" & set /p rb="Reboot device now? (y = yes, anything else = back) >> "
 call :_noin rb || goto dcx_noinput
-if /i "!rb!"=="y" adb reboot <nul
+if /i not "!rb!"=="y" goto tw_safevol
+adb reboot <nul
+timeout /t 1 /nobreak > nul
+:: Disconnect only this phone, and only on Wi-Fi, as the main Reboot does.
+call :_wifi_ser ANDROID_SERIAL || goto tw_safevol
+adb disconnect !ANDROID_SERIAL! <nul
 goto tw_safevol
 
 :tw_safevol_dose
 if %SDK% LSS 34 (
     echo [%r%^^!%w%] Needs Android 14 or newer - this device reports API %SDK%.
+    timeout /t 2 /nobreak >nul
+    goto tw_safevol
+)
+if not defined _svdose if not defined _svans (
+    echo [%r%^^!%w%] The phone did not answer, so nothing was sent.
+    timeout /t 2 /nobreak >nul
+    goto tw_safevol
+)
+if not defined _svdose (
+    echo [%r%^^!%w%] This build has no sound-dose command - it came with an Android 14 update.
     timeout /t 2 /nobreak >nul
     goto tw_safevol
 )
@@ -11011,11 +14683,11 @@ echo  ---- %EXP_NS% ----
 :: To a file with an end marker first: piped straight to more, a phone that stopped answering
 :: printed the same empty table as no match.
 adb shell "settings list %EXP_NS% && echo _DCXEND" <nul >"!DCX_TMP!\exp_list.txt" 2>nul
-findstr /b /c:"_DCXEND" "!DCX_TMP!\exp_list.txt" >nul 2>&1 || (echo  [%r%^^!%w%] The phone did not answer, so nothing could be listed. & goto tw_exp_list_end)
+(findstr /b /c:"_DCXEND" <"!DCX_TMP!\exp_list.txt") >nul 2>&1 || (echo  [%r%^^!%w%] The phone did not answer, so nothing could be listed. & goto tw_exp_list_end)
 if defined EXP_FLT (
-    findstr /v /b /c:"_DCXEND" "!DCX_TMP!\exp_list.txt" | findstr /i /c:"%EXP_FLT%" | more
+    findstr /v /b /c:"_DCXEND" <"!DCX_TMP!\exp_list.txt" | findstr /i /c:"%EXP_FLT%" | more
 ) else (
-    findstr /v /b /c:"_DCXEND" "!DCX_TMP!\exp_list.txt" | more
+    findstr /v /b /c:"_DCXEND" <"!DCX_TMP!\exp_list.txt" | more
 )
 
 :tw_exp_list_end
@@ -11029,12 +14701,7 @@ call :_tw_askns
 if not defined EXP_NS goto tw_explorer
 call :_tw_askkey
 if not defined EXP_KEY goto tw_explorer
-set "EXP_OLD="
-for /f "delims=" %%v in ('adb shell settings get %EXP_NS% %EXP_KEY% 2^>nul ^<nul') do set "EXP_OLD=%%v"
-:: No output means the phone did not answer: an unset key reads "null".
-if not defined EXP_OLD goto tw_exp_noans
-:: Device values may hold cmd metacharacters: strip quotes, then echo inside quotes.
-set "EXP_OLD=!EXP_OLD:"=!"
+call :_tw_exp_read || goto tw_exp_noans
 echo.
 echo  %EXP_NS% %EXP_KEY% = "!EXP_OLD!"
 echo  Press any key . . .
@@ -11046,10 +14713,7 @@ call :_tw_askns
 if not defined EXP_NS goto tw_explorer
 call :_tw_askkey
 if not defined EXP_KEY goto tw_explorer
-set "EXP_OLD="
-for /f "delims=" %%v in ('adb shell settings get %EXP_NS% %EXP_KEY% 2^>nul ^<nul') do set "EXP_OLD=%%v"
-if not defined EXP_OLD goto tw_exp_noans
-set "EXP_OLD=!EXP_OLD:"=!"
+call :_tw_exp_read || goto tw_exp_noans
 echo  Current value: "!EXP_OLD!"
 set "EXP_VAL=" & set /p EXP_VAL="New value (blank = cancel) >> "
 call :_noin EXP_VAL || goto dcx_noinput
@@ -11086,10 +14750,7 @@ call :_tw_askns
 if not defined EXP_NS goto tw_explorer
 call :_tw_askkey
 if not defined EXP_KEY goto tw_explorer
-set "EXP_OLD="
-for /f "delims=" %%v in ('adb shell settings get %EXP_NS% %EXP_KEY% 2^>nul ^<nul') do set "EXP_OLD=%%v"
-if not defined EXP_OLD goto tw_exp_noans
-set "EXP_OLD=!EXP_OLD:"=!"
+call :_tw_exp_read || goto tw_exp_noans
 echo  Current value: "!EXP_OLD!"
 echo.
 echo  Command: adb shell settings delete %EXP_NS% %EXP_KEY%
@@ -11103,9 +14764,21 @@ echo  Press any key . . .
 pause >nul
 goto tw_explorer
 
+:_tw_exp_read
+:: EXP_OLD = the value of EXP_NS EXP_KEY, quotes stripped (device values may hold cmd metacharacters,
+:: so they are echoed inside quotes). An unset key reads "null"; an empty value leaves EXP_OLD empty;
+:: errorlevel 1 when the phone did not answer.
+set "EXP_OLD="
+for /f delims^=^ eol^= %%v in ('adb shell settings get %EXP_NS% %EXP_KEY% 2^>nul ^<nul') do set "EXP_OLD=%%v"
+if not defined EXP_OLD call :_sg_empty %EXP_NS% %EXP_KEY% && exit /b 0
+if not defined EXP_OLD exit /b 1
+set "EXP_OLD=!EXP_OLD:"=!"
+exit /b 0
+
 :tw_exp_noans
 echo.
-echo [%r%^^!%w%] The phone did not answer, so %EXP_NS% %EXP_KEY% could not be read. Nothing was changed.
+echo [%r%^^!%w%] The phone did not answer, so nothing was read or changed:
+echo     %EXP_NS% %EXP_KEY%
 echo  Press any key . . .
 pause >nul
 goto tw_explorer
@@ -11170,11 +14843,14 @@ exit /b 0
 :_tw_wb_get
 :: Args: ns, key, variable to fill, flag variable. For editors that write back the list they read.
 :: Prints the value and fills arg 3 with it, null if unset. A quote or bang in it leaves arg 3
-:: empty and sets arg 4; no answer from the phone leaves both empty, errorlevel 1.
+:: empty and sets arg 4; no answer from the phone leaves both empty, errorlevel 1. An empty value
+:: leaves both empty and sets _wbemp, errorlevel 0.
 :: Read with delayed expansion OFF and no eol, or bangs become PC vars.
+set "_wbemp="
 setlocal DisableDelayedExpansion
 set "_wbv="
 for /f delims^=^ eol^= %%v in ('adb shell settings get %~1 %~2 2^>nul ^<nul') do for /f delims^=^ eol^= %%w in ("%%v") do set "_wbv=%%w"
+if not defined _wbv call :_sg_empty %~1 %~2 && goto _tw_wb_empty
 if not defined _wbv goto _tw_wb_unread
 setlocal EnableDelayedExpansion
 echo  %~2 (%~1) = "!_wbv!"
@@ -11194,6 +14870,11 @@ exit /b 0
 echo  %~2 (%~1) - the phone did not answer, so the list was not read.
 endlocal & set "%~3=" & set "%~4="
 exit /b 1
+
+:_tw_wb_empty
+echo  %~2 (%~1) = "" ^(empty^)
+endlocal & set "%~3=" & set "%~4=" & set "_wbemp=1"
+exit /b 0
 
 :_tw_undo_ensure
 :: Lazily creates the session undo .bat: :dcx_do and :dcx_report up top, then a growing :dcx_main.
@@ -11288,8 +14969,9 @@ for /f "delims=" %%s in ('adb get-serialno 2^>nul') do set "_tus=%%s"
 if not defined _tus exit /b 0
 if /i "!_tus!"=="unknown" exit /b 0
 if /i "!_tus!"=="!_TW_UNDO_SER!" exit /b 0
-echo  [%b%i%w%] Another phone or connection is in use now ^(!_tus!^): changes from here go into a
-echo        new session undo file. The earlier one stays in dcx_backups for the other phone.
+echo  [%b%i%w%] Another phone or connection is in use now: changes from here go into a new
+echo        session undo file. The earlier one stays in dcx_backups for the other phone.
+echo        In use now: !_tus!
 set "_tw_ue_hold=1"
 set "EXP_UNDO="
 exit /b 1
@@ -11306,6 +14988,37 @@ set "_TWSEEN_%~1_%~2=1"
 :: An unanswered read leaves only a DCX_SKIP comment: unmark the key so the next write tries again.
 call :_bk_settings %~1 %~2 EXP_UNDO || set "_TWSEEN_%~1_%~2="
 call :_tw_undo_finish
+exit /b
+
+:_tw_undo_night
+:: Dark theme's undo. Android applies a settings put of secure ui_night_mode only after a reboot (its
+:: observer only updates persist.sys.theme), so the value goes back through cmd uimode night: 0 auto,
+:: 1 no, 2 yes. A custom schedule (3) or no answer is captured as a plain key by :_tw_undo_add.
+call :_tw_undo_ensure
+if defined _TWSEEN_secure_ui_night_mode exit /b 0
+set "_nmv=" & set "_nmc="
+for /f "delims=" %%v in ('adb shell settings get secure ui_night_mode 2^>nul ^<nul') do set "_nmv=%%v"
+if defined _nmv for /f "delims=" %%a in ("!_nmv!") do set "_nmv=%%a"
+if "!_nmv!"=="0" set "_nmc=auto"
+if "!_nmv!"=="1" set "_nmc=no"
+if "!_nmv!"=="2" set "_nmc=yes"
+if not defined _nmc goto _tw_undo_night_plain
+call :_tw_undo_prep || goto _tw_undo_broken
+set "_TWSEEN_secure_ui_night_mode=1"
+>>"!EXP_UNDO!" echo :: DCX_KEY settings secure ui_night_mode
+set "_BKCMD=cmd uimode night !_nmc!"
+call :_bk_emit EXP_UNDO || set "_TWSEEN_secure_ui_night_mode="
+call :_tw_undo_finish
+exit /b
+
+:_tw_undo_night_plain
+:: Not set, a custom schedule, or no answer: the undo is a plain write of the key, said here. No
+:: answer records no restore line (:_tw_undo_add leaves the key unmarked), which is said instead.
+call :_tw_undo_add secure ui_night_mode
+if defined _TWSEEN_secure_ui_night_mode echo  [%b%i%w%] Dark theme was not set as on, off or auto before: its undo writes the key
+if defined _TWSEEN_secure_ui_night_mode echo      back, which Android applies after a reboot.
+if not defined _TWSEEN_secure_ui_night_mode echo  [%y%WARN%w%] The phone did not say how dark theme was set, so no undo was recorded for it.
+timeout /t 3 /nobreak >nul
 exit /b
 
 :_tw_undo_dcfg
@@ -11371,8 +15084,8 @@ if not defined EXP_UNDO exit /b 1
 if not exist "!EXP_UNDO!" exit /b 1
 :: The .tmp exists even when findstr fails: trust it only if it still holds :dcx_main.
 del "!EXP_UNDO!.tmp" > nul 2>&1
-findstr /v /b /c:"goto :dcx_report" "!EXP_UNDO!" > "!EXP_UNDO!.tmp" 2>nul
-findstr /b /c:":dcx_main" "!EXP_UNDO!.tmp" >nul 2>&1 || goto _tw_undo_prep_fail
+(findstr /v /b /c:"goto :dcx_report" <"!EXP_UNDO!") > "!EXP_UNDO!.tmp" 2>nul
+(findstr /b /c:":dcx_main" <"!EXP_UNDO!.tmp") >nul 2>&1 || goto _tw_undo_prep_fail
 move /y "!EXP_UNDO!.tmp" "!EXP_UNDO!" >nul || goto _tw_undo_prep_fail
 exit /b 0
 
@@ -11499,6 +15212,9 @@ call :logo
 echo.
 set "IBCUR="
 call :_tw_wb_get secure icon_blacklist IBCUR IBODD
+set "IBEMP=!_wbemp!"
+:: Unset is not an empty list: SystemUI then hides config_statusBarIconsToExclude.
+if "!IBCUR!"=="null" echo    ^(not set: SystemUI hides its built-in defaults - rotate and headset on AOSP^)
 :: Flag as odd a list the plain for below would change: * and ? expand as wildcards, a caret is
 :: lost, and ; = and space turn into commas. The caret is doubled because the line holds a bang.
 set "_ibw="
@@ -11510,7 +15226,7 @@ echo  name is simply ignored by SystemUI, it does not break anything.
 echo.
 echo    %g%[%w%1%g%]%w% Hide an icon
 echo    %g%[%w%2%g%]%w% Show an icon again
-echo    %g%[%w%3%g%]%w% Clear the list (delete key - every icon returns)
+echo    %g%[%w%3%g%]%w% Clear the list (delete key - back to the defaults: rotate, headset on AOSP)
 echo    %g%[%w%4%g%]%w% Back
 set "ic=" & set /p ic="Choose An Option >> "
 call :_noin ic || goto dcx_noinput
@@ -11583,11 +15299,12 @@ goto tw_ib_addgo
 
 :tw_ib_addgo
 if defined IBODD goto tw_ib_odd
-if not defined IBCUR goto tw_ib_unread
+if not defined IBCUR if not defined IBEMP goto tw_ib_unread
+if "!IBCUR!"=="null" goto tw_ib_addnull
 call :_tw_undo_add secure icon_blacklist
 :: Rebuild without the tokens being added, so re-hiding cannot duplicate; IBTOK may hold several.
 set "IBNEW="
-if "!IBCUR!"=="null" goto _tw_ib_addput
+if defined IBEMP goto _tw_ib_addput
 for %%t in (!IBCUR!) do (
     set "IBHIT="
     for %%u in (!IBTOK!) do if /i "%%t"=="%%u" set "IBHIT=1"
@@ -11600,14 +15317,40 @@ set "IBNEW=!IBNEW:~1!"
 adb shell settings put secure icon_blacklist !IBNEW! <nul
 goto tw_icons
 
+:tw_ib_addnull
+:: A list written now replaces SystemUI's defaults, so those two are kept in it on a yes.
+echo.
+echo  The list is not set, so SystemUI hides its built-in defaults ^(rotate and headset on AOSP;
+echo  some makers differ^). A list written now replaces them.
+echo    [Y] Keep rotate and headset hidden too    [N] Hide only !IBTOK!
+:: Ctrl+C makes choice return 0; treat it as Back.
+choice /c:YN /n >nul
+if errorlevel 2 goto tw_ib_addnull_only
+if not errorlevel 1 goto tw_icons
+set "IBNEW="
+for %%t in (rotate headset) do (
+    set "IBHIT="
+    for %%u in (!IBTOK!) do if /i "%%t"=="%%u" set "IBHIT=1"
+    if not defined IBHIT set "IBNEW=!IBNEW!,%%t"
+)
+goto tw_ib_addnull_put
+
+:tw_ib_addnull_only
+set "IBNEW="
+
+:tw_ib_addnull_put
+call :_tw_undo_add secure icon_blacklist
+goto _tw_ib_addput
+
 :tw_ib_del
 cls
 title Icon Blacklist : restore
 call :logo
 echo.
 if defined IBODD goto tw_ib_odd
-if not defined IBCUR goto tw_ib_unread
-if "!IBCUR!"=="null" goto tw_ib_empty
+if not defined IBCUR if not defined IBEMP goto tw_ib_unread
+if defined IBEMP goto tw_ib_empty
+if "!IBCUR!"=="null" goto tw_ib_unset
 :: Clear any stale IBT_n from an earlier, longer list before renumbering.
 for /f "delims==" %%v in ('set IBT_ 2^>nul') do set "%%v="
 set "IBN=0"
@@ -11630,7 +15373,8 @@ if not defined IBTOK goto tw_ib_del
 call :_tw_undo_add secure icon_blacklist
 set "IBNEW="
 for %%t in (!IBCUR!) do if not "%%t"=="!IBTOK!" set "IBNEW=!IBNEW!,%%t"
-if not defined IBNEW goto tw_ib_clear
+:: The last one shown again: an empty list, not a delete, which would hide SystemUI's defaults.
+if not defined IBNEW goto tw_ib_putempty
 set "IBNEW=!IBNEW:~1!"
 adb shell settings put secure icon_blacklist !IBNEW! <nul
 goto tw_icons
@@ -11638,6 +15382,20 @@ goto tw_icons
 :tw_ib_empty
 echo  The blacklist is empty - nothing to restore.
 timeout /t 2 /nobreak >nul
+goto tw_icons
+
+:tw_ib_unset
+echo  The list is not set, so SystemUI hides only its built-in defaults ^(rotate and headset on
+echo  AOSP^). An empty list shows every icon.
+echo    [Y] Show them too ^(write an empty list^)    [N] Back
+:: Ctrl+C makes choice return 0; treat it as Back.
+choice /c:YN /n >nul
+if errorlevel 2 goto tw_icons
+if not errorlevel 1 goto tw_icons
+call :_tw_undo_add secure icon_blacklist
+
+:tw_ib_putempty
+adb shell settings put secure icon_blacklist '' <nul
 goto tw_icons
 
 :tw_ib_clear
@@ -11673,7 +15431,7 @@ call :logo
 echo.
 set "HUV="
 for /f "delims=" %%i in ('adb shell settings get global heads_up_notifications_enabled 2^>nul ^<nul') do set "HUV=%%i"
-if "!HUV!"=="" set "HUV=null"
+if "!HUV!"=="" call :_sg_show global heads_up_notifications_enabled HUV
 set "HUV=!HUV:"=!"
 echo  heads_up_notifications_enabled (global) = "!HUV!"
 echo    (1 = pop-ups shown; 0 OR UNSET = notifications go straight to the shade)
@@ -11704,7 +15462,7 @@ call :logo
 echo.
 set "FSV="
 for /f "delims=" %%i in ('adb shell settings get system font_scale 2^>nul ^<nul') do set "FSV=%%i"
-if "!FSV!"=="" set "FSV=null"
+if "!FSV!"=="" call :_sg_show system font_scale FSV
 set "FSV=!FSV:"=!"
 echo  font_scale (system) = "!FSV!"   (1.0 = platform default)
 echo  Applies live. DCX accepts 0.5 - 2.0 only: outside that range app
@@ -11760,7 +15518,7 @@ call :logo
 echo.
 set "LPTV="
 for /f "delims=" %%i in ('adb shell settings get secure long_press_timeout 2^>nul ^<nul') do set "LPTV=%%i"
-if "!LPTV!"=="" set "LPTV=null"
+if "!LPTV!"=="" call :_sg_show secure long_press_timeout LPTV
 set "LPTV=!LPTV:"=!"
 echo  long_press_timeout (secure) = "!LPTV!" ms   (platform default 400)
 echo  How long a touch must be held before it counts as a long-press.
@@ -11815,7 +15573,7 @@ call :logo
 echo.
 set "SAWV="
 for /f "delims=" %%i in ('adb shell settings get global stay_on_while_plugged_in 2^>nul ^<nul') do set "SAWV=%%i"
-if "!SAWV!"=="" set "SAWV=null"
+if "!SAWV!"=="" call :_sg_show global stay_on_while_plugged_in SAWV
 set "SAWV=!SAWV:"=!"
 echo  stay_on_while_plugged_in (global) = "!SAWV!"
 echo  Bitmask, add the sources you want:  AC=1  USB=2  wireless=4  dock=8
@@ -11879,7 +15637,7 @@ echo  Dark theme, as the device reports it:
 for /f "delims=" %%i in ('adb shell cmd uimode night 2^>nul ^<nul') do echo    %%i
 set "NDA="
 for /f "delims=" %%i in ('adb shell settings get secure night_display_activated 2^>nul ^<nul') do set "NDA=%%i"
-if "!NDA!"=="" set "NDA=null"
+if "!NDA!"=="" call :_sg_show secure night_display_activated NDA
 set "NDA=!NDA:"=!"
 echo  night_display_activated (secure) = "!NDA!"   (1 = filter on)
 echo.
@@ -11897,10 +15655,10 @@ echo    %g%[%w%7%g%]%w% Back
 set "nm=" & set /p nm="Choose An Option >> "
 call :_noin nm || goto dcx_noinput
 if not defined nm goto tw_night
-:: cmd uimode night writes secure ui_night_mode, so that is the key captured for undo.
-if "!nm!"=="1" (call :_tw_undo_add secure ui_night_mode & adb shell cmd uimode night yes <nul & timeout /t 1 /nobreak >nul & goto tw_night)
-if "!nm!"=="2" (call :_tw_undo_add secure ui_night_mode & adb shell cmd uimode night no <nul & timeout /t 1 /nobreak >nul & goto tw_night)
-if "!nm!"=="3" (call :_tw_undo_add secure ui_night_mode & adb shell cmd uimode night auto <nul & timeout /t 1 /nobreak >nul & goto tw_night)
+:: cmd uimode night writes secure ui_night_mode; its undo is a cmd uimode night line (:_tw_undo_night).
+if "!nm!"=="1" (call :_tw_undo_night & adb shell cmd uimode night yes <nul & timeout /t 1 /nobreak >nul & goto tw_night)
+if "!nm!"=="2" (call :_tw_undo_night & adb shell cmd uimode night no <nul & timeout /t 1 /nobreak >nul & goto tw_night)
+if "!nm!"=="3" (call :_tw_undo_night & adb shell cmd uimode night auto <nul & timeout /t 1 /nobreak >nul & goto tw_night)
 if "!nm!"=="4" (call :_tw_undo_add secure night_display_activated & adb shell settings put secure night_display_activated 1 <nul & goto tw_night)
 if "!nm!"=="5" (call :_tw_undo_add secure night_display_activated & adb shell settings put secure night_display_activated 0 <nul & goto tw_night)
 if "!nm!"=="6" goto tw_night_temp
@@ -11911,7 +15669,7 @@ goto tw_night
 echo.
 set "NDT="
 for /f "delims=" %%i in ('adb shell settings get secure night_display_color_temperature 2^>nul ^<nul') do set "NDT=%%i"
-if "!NDT!"=="" set "NDT=null"
+if "!NDT!"=="" call :_sg_show secure night_display_color_temperature NDT
 set "NDT=!NDT:"=!"
 echo  Current: "!NDT!" K. Lower = warmer/more orange. Typical 2850 - 4800.
 set "NDT=" & set /p NDT="Kelvin (blank = cancel) >> "
@@ -11941,7 +15699,7 @@ echo  cosmetic, changes nothing real, and ends on exit or reboot.
 echo.
 set "DMA="
 for /f "delims=" %%i in ('adb shell settings get global sysui_demo_allowed 2^>nul ^<nul') do set "DMA=%%i"
-if "!DMA!"=="" set "DMA=null"
+if "!DMA!"=="" call :_sg_show global sysui_demo_allowed DMA
 set "DMA=!DMA:"=!"
 echo  sysui_demo_allowed (global) = "!DMA!"   (must be 1 for demo mode)
 echo  There is no way to read back whether demo mode is currently ON - the
@@ -12069,14 +15827,22 @@ if defined PROFNAME (
 if defined PROFNAME if exist "!PROFF!" goto _tw_prof_exists
 
 :_tw_prof_write
-> "!PROFF!" echo # DCX profile saved %date% %time% mode=!PROFMODE!
->>"!PROFF!" echo # format: namespace^|key^|value   (value DELETE removes the key)
-call :_tw_prof_add_tweaks PROFF
-if /i "!PROFMODE!"=="stack" call :_tw_prof_add_stack PROFF
+:: Written to a work file, checked, then moved over the target: a failed redirect sets no errorlevel,
+:: so an old profile written over in place would pass the checks as new. A phone that is gone leaves
+:: only comment lines. The old profile is not touched until the new one is complete.
+set "PROFW=!PROFDIR!\.pf_new_!DCX_SID!.tmp"
+del "!PROFW!" >nul 2>&1
+:: A save stopped by X or Ctrl+C leaves its work file. Those dated two days back go: a save still
+:: running wrote its own within the last minute, so it is dated today or yesterday.
+forfiles /p "!PROFDIR!" /m .pf_new_*.tmp /d -2 /c "cmd /c if @isdir==FALSE del @path" >nul 2>&1
+> "!PROFW!" echo # DCX profile saved !date! !time! mode=!PROFMODE!
+>>"!PROFW!" echo # format: namespace^|key^|value   (value DELETE removes the key)
+call :_tw_prof_add_tweaks PROFW
+if /i "!PROFMODE!"=="stack" call :_tw_prof_add_stack PROFW
 echo.
-:: A failed redirect sets no errorlevel, and a phone that is gone leaves only comment lines.
-if not exist "!PROFF!" goto _tw_prof_nowrite
-findstr /v /b /c:"#" "!PROFF!" >nul 2>&1 || goto _tw_prof_nodata
+if not exist "!PROFW!" goto _tw_prof_nowrite
+(findstr /v /b /c:"#" <"!PROFW!") >nul 2>&1 || goto _tw_prof_nodata
+move /y "!PROFW!" "!PROFF!" >nul 2>&1 || goto _tw_prof_noreplace
 echo  Saved: !PROFF!
 echo  Edit it in Notepad to trim it down to just the keys you care about.
 echo  Press any key . . .
@@ -12098,8 +15864,17 @@ echo  Press any key . . .
 pause >nul
 goto tw_profile
 
+:_tw_prof_noreplace
+del "!PROFW!" >nul 2>&1
+echo  [%r%^^!%w%] The profile could not be replaced ^(read-only, in use or held by antivirus^), so it
+echo      still holds its old values. Nothing was saved:
+echo      !PROFF!
+echo  Press any key . . .
+pause >nul
+goto tw_profile
+
 :_tw_prof_nodata
-del "!PROFF!" >nul 2>&1
+del "!PROFW!" >nul 2>&1
 echo  [%y%WARN%w%] The phone gave no values - nothing was saved. Check the connection and try again.
 echo  Press any key . . .
 pause >nul
@@ -12122,6 +15897,7 @@ call :_tw_prof_add global sysui_demo_allowed "%~1"
 call :_tw_prof_add secure sysui_qs_tiles "%~1"
 call :_tw_prof_add secure camera_double_tap_power_gesture_disabled "%~1"
 call :_tw_prof_add global charging_sounds_enabled "%~1"
+call :_tw_prof_add secure charging_sounds_enabled "%~1"
 call :_tw_prof_add global sys_storage_threshold_percentage "%~1"
 call :_tw_prof_add global low_power_trigger_level "%~1"
 call :_tw_prof_add global enable_freeform_support "%~1"
@@ -12129,6 +15905,7 @@ call :_tw_prof_add secure ui_night_mode "%~1"
 call :_tw_prof_add secure camera_double_twist_to_flip_enabled "%~1"
 call :_tw_prof_add secure camera_gesture_disabled "%~1"
 call :_tw_prof_add global charging_vibration_enabled "%~1"
+call :_tw_prof_add secure charging_vibration_enabled "%~1"
 call :_tw_prof_add global sys_storage_threshold_max_bytes "%~1"
 call :_tw_prof_add global force_resizable_activities "%~1"
 call :_tw_prof_add global default_install_location "%~1"
@@ -12172,7 +15949,8 @@ setlocal DisableDelayedExpansion
 set "PVAL="
 set "PGOT="
 :: The inner for /f drops the trailing CR older adb builds leave.
-for /f "delims=" %%v in ('adb shell settings get %~1 %~2 2^>nul ^<nul') do set "PGOT=1" & for /f delims^=^ eol^= %%w in ("%%v") do set "PVAL=%%w"
+for /f delims^=^ eol^= %%v in ('adb shell settings get %~1 %~2 2^>nul ^<nul') do set "PGOT=1" & for /f delims^=^ eol^= %%w in ("%%v") do set "PVAL=%%w"
+if not defined PGOT call :_sg_empty %~1 %~2 && goto _tw_prof_empty
 setlocal EnableDelayedExpansion
 if not defined PGOT goto _tw_prof_unread
 if /i "!PVAL!"=="null" goto _tw_prof_del
@@ -12197,7 +15975,16 @@ exit /b
 >>"!%~3!" echo # %~1^|%~2 skipped - the device did not answer, value not captured
 exit /b
 
+:_tw_prof_empty
+:: Reached with delayed expansion off, before the second setlocal.
+setlocal EnableDelayedExpansion
+>>"!%~3!" echo # %~1^|%~2 skipped - it holds an empty value, which a profile does not keep
+exit /b
+
 :tw_prof_pick
+set "_pf_from=1"
+
+:tw_prof_pick_page
 cls
 title Profiles : !PFMODE!
 call :logo
@@ -12211,6 +15998,7 @@ set "PROFSEL=" & set /p PROFSEL="Which profile? >> "
 call :_noin PROFSEL || goto dcx_noinput
 if not defined PROFSEL goto tw_prof_pick_ask
 if "!PROFSEL!"=="0" goto tw_profile
+if /i "!PROFSEL!"=="M" call :_pf_more & goto tw_prof_pick_page
 call :_pf_take PROFSEL || goto tw_prof_pick_ask
 set "PFFILE=!DCX_TMP!\pf_sel.txt"
 echo.
@@ -12252,6 +16040,8 @@ goto tw_profile
 set "_pf_mode=%~1"
 set "_pf_same=0" & set "_pf_diff=0" & set "_pf_unr=0" & set "_pf_skip=0"
 if "!_pf_mode!"=="apply" call :_act_reset
+:: The first line read may start with a UTF-8 BOM (:_pf_bom).
+set "_pf_first=1"
 :: :_tw_pa_raw looks at each line with delayed expansion off, while a ! is still there to see.
 for /f "usebackq eol=# tokens=1-3 delims=|" %%a in ("!PFFILE!") do (
     setlocal DisableDelayedExpansion
@@ -12268,6 +16058,7 @@ if "!_pf_mode!"=="quiet" exit /b
 echo.
 if "!_pf_mode!"=="apply" goto _pf_run_sum
 if "!_pf_same!!_pf_diff!!_pf_unr!"=="000" echo [%y%WARN%w%] No namespace^|key^|value line in this profile could be checked.
+if "!_pf_same!!_pf_diff!!_pf_unr!"=="000" echo        A profile is plain text: save it in Notepad as UTF-8 or ANSI.
 echo  !_pf_same! match, !_pf_diff! differ, !_pf_unr! not read, !_pf_skip! line^(s^) skipped. Nothing was written.
 exit /b
 
@@ -12280,10 +16071,14 @@ exit /b
 
 :_pf_run_none
 echo [%y%WARN%w%] No line in this profile could be applied - nothing was written.
+echo        A profile is plain text: save it in Notepad as UTF-8 or ANSI.
 exit /b
 
 :_pf_line
-call :_pf_valid || goto _pf_l_skip
+:: errorlevel 2: a comment behind a BOM, passed over like any comment.
+call :_pf_valid
+if errorlevel 2 exit /b
+if errorlevel 1 goto _pf_l_skip
 call :_pf_get !PNS! !PKEY!
 set "_pf_now=!PNOW!"
 if defined _pg_odd set "_pf_now=(a value with characters DCX will not show)"
@@ -12314,7 +16109,15 @@ set /a _pf_skip+=1
 exit /b
 
 :_pf_l_write
-call :_tw_undo_add !PNS! !PKEY!
+:: Dark theme goes through cmd uimode night, which applies at once; a settings put waits for a reboot.
+set "_pfnm="
+if /i "!PNS!"=="secure" if /i "!PKEY!"=="ui_night_mode" (
+    if "!PVAL!"=="0" set "_pfnm=auto"
+    if "!PVAL!"=="1" set "_pfnm=no"
+    if "!PVAL!"=="2" set "_pfnm=yes"
+)
+if defined _pfnm (call :_tw_undo_night) else (call :_tw_undo_add !PNS! !PKEY!)
+if defined _pfnm (adb shell cmd uimode night !_pfnm! <nul >nul 2>&1 & goto _pf_l_rb)
 if "!PVAL!"=="DELETE" goto _pf_l_del
 :: One argument, value single-quoted for the phone's sh; the value set holds no quote.
 adb shell "settings put !PNS! !PKEY! '!PVAL!'" <nul >nul 2>&1
@@ -12355,13 +16158,20 @@ set "PVAL=!_pa_val!"
 set "_pv="
 if defined PVAL for /f "delims=" %%v in ("!PVAL!") do set "_pv=%%v"
 set "PVAL=!_pv!"
+if defined _pf_first (call :_pf_bom || exit /b 2)
 if "!_pa_odd!"=="key" goto _tw_pa_oddkey
 if not defined PNS goto _tw_pa_short
 if not defined PKEY goto _tw_pa_short
+:: Letters only, first: if /i compares as Windows sorts, which gives some characters no weight (U+FFFD,
+:: a soft hyphen), so a line disabled with one in front of global would match and go live.
+set "_pabad="
+for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ" %%c in ("!PNS!") do set "_pabad=1"
+if defined _pabad goto _tw_pa_badns
 :: Sent in lowercase, the name Save writes, whatever case the line uses.
 if /i "!PNS!"=="system" (set "PNS=system" & goto _tw_pa_ns_ok)
 if /i "!PNS!"=="secure" (set "PNS=secure" & goto _tw_pa_ns_ok)
 if /i "!PNS!"=="global" (set "PNS=global" & goto _tw_pa_ns_ok)
+:_tw_pa_badns
 echo    skip - unknown namespace: !PNS!
 exit /b 1
 
@@ -12378,6 +16188,21 @@ call :_tw_safechk PVAL || goto _tw_pa_badval
 set "_pabad="
 for /f "eol=a delims=abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.,:/=+()-" %%c in ("!PVAL!") do set "_pabad=1"
 if defined _pabad goto _tw_pa_badval
+exit /b 0
+
+:_pf_bom
+:: The first line read. A file saved as UTF-8 with a BOM starts with that invisible mark, one character
+:: at DCX's code page 65001. if /i compares as Windows sorts, which gives the mark no weight: the first
+:: character goes only when the line reads the same without it, so a ; or + that disables a line stays
+:: and the line is skipped. No if tells the BOM from the other characters the sort ignores (U+FFFD, a
+:: soft hyphen): on this line only, one of those goes too. errorlevel 2: a comment behind the mark, or
+:: nothing at all, to pass over.
+set "_pf_first="
+if not defined PNS exit /b 0
+if /i not "!PNS!"=="!PNS:~1!" exit /b 0
+if "!PNS:~1,1!"=="#" exit /b 2
+set "PNS=!PNS:~1!"
+if not defined PNS if not defined PKEY exit /b 2
 exit /b 0
 
 :_tw_pa_short
@@ -12408,17 +16233,36 @@ exit /b 0
 
 :_pf_list
 :: Numbered list of PROFDIR\*.txt, newest first, printed with delayed expansion off so a ! survives.
+:: 23 a page from _pf_from: a classic window is 37 rows with no scrollback, and the newest profiles,
+:: listed first, would scroll away for good. The numbers stay; M shows the next page.
+if not defined _pf_from set "_pf_from=1"
+set /a "_pf_to=_pf_from+23"
 set "_pf_n=0"
 for /f "delims=" %%f in ('dir /b /o-d /a-d "%%PROFDIR%%\*.txt" 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_pff=%%f"
+    call :_pf_drop
+    endlocal
+    if errorlevel 1 (
     set /a _pf_n+=1
-    for /f %%n in ("!_pf_n!") do (
+    if !_pf_n! GEQ !_pf_from! if !_pf_n! LSS !_pf_to! for /f %%n in ("!_pf_n!") do (
         setlocal DisableDelayedExpansion
         echo     %g%[%w%%%n%g%]%w% %%f
         endlocal
     )
+    )
 )
 if "!_pf_n!"=="0" exit /b 1
+set /a "_pf_last=_pf_to-1"
+if !_pf_last! GTR !_pf_n! set "_pf_last=!_pf_n!"
+if !_pf_n! GTR 23 echo     %g%[%w%M%g%]%w% More ^(!_pf_from!-!_pf_last! of !_pf_n! shown^)
 exit /b 0
+
+:_pf_more
+:: After M: the next page of :_pf_list, then back to the first.
+set /a "_pf_from=_pf_to"
+if !_pf_from! GTR !_pf_n! set "_pf_from=1"
+exit /b
 
 :_pf_take
 :: %1 = NAME of the variable holding the typed number. Copies that profile to !DCX_TMP!\pf_sel.txt.
@@ -12429,19 +16273,37 @@ for /f "eol=0 delims=0123456789" %%c in ("!_pf_s!") do set "_pf_bad=1"
 if defined _pf_bad exit /b 1
 del "!DCX_TMP!\pf_sel.txt" >nul 2>&1
 set "_pf_c=0"
-:: Appended with copy /b: type exits 0 on a file it could not read.
+:: Read with copy /b, which fails on a file it cannot read, and appended through type, which turns a
+:: file saved as Unicode (UTF-16 little-endian with its BOM) into plain lines: for /f reads none. A
+:: big-endian one stays unreadable, and the run says no line could be checked.
 for %%y in ("!DCX_TMP!") do for %%z in ("!PROFDIR!") do for /f "delims=" %%f in ('dir /b /o-d /a-d "%%PROFDIR%%\*.txt" 2^>nul') do (
+    setlocal DisableDelayedExpansion
+    set "_pff=%%f"
+    call :_pf_drop
+    endlocal
+    if errorlevel 1 (
     set /a _pf_c+=1
     if "!_pf_c!"=="!_pf_s!" (
         setlocal DisableDelayedExpansion
         > "%%~y\pf_sel.txt" echo # from %%f
-        copy /y /b "%%~y\pf_sel.txt" + "%%~z\%%f" "%%~y\pf_sel.txt" >nul 2>&1 || (del "%%~y\pf_sel.txt" >nul 2>&1 & echo  Could not read %%f)
+        copy /y /b "%%~z\%%f" "%%~y\pf_raw.txt" >nul 2>&1 && type "%%~y\pf_raw.txt" >>"%%~y\pf_sel.txt" 2>nul || (del "%%~y\pf_sel.txt" >nul 2>&1 & echo  Could not read %%f)
+        del "%%~y\pf_raw.txt" >nul 2>&1
         if exist "%%~y\pf_sel.txt" echo  Selected: %%f
         endlocal
+    )
     )
 )
 if not exist "!DCX_TMP!\pf_sel.txt" exit /b 1
 exit /b 0
+
+:_pf_drop
+setlocal EnableDelayedExpansion
+if /i "!_pff!"=="library_favourites.txt" (endlocal & exit /b 0)
+if /i "!_pff!"=="wifi_ips.txt" (endlocal & exit /b 0)
+if /i "!_pff!"=="wifi_phones.txt" (endlocal & exit /b 0)
+if /i "!_pff:~0,15!"=="gms_subset_off_" (endlocal & exit /b 0)
+if /i "!_pff:~0,12!"=="logtags_off_" (endlocal & exit /b 0)
+endlocal & exit /b 1
 
 :_pf_get
 :: %1 ns %2 key. PNOW = value or null; _pg_unr = no answer; _pg_odd = not shown, PNOW empty (_pg_emp = empty value).
@@ -12523,9 +16385,9 @@ call :_ps_rule secure high_text_contrast_enabled set 1 1 DELETE
 goto tw_ps_show
 
 :tw_ps_snap
-:: A deleted window or animator scale keeps its live value until reboot, so their undo writes 1.0.
+:: A deleted animation scale keeps its live value until reboot, so the undo of each writes 1.0.
 call :_ps_rule global window_animation_scale max 0.5 0.5 1.0
-call :_ps_rule global transition_animation_scale max 0.5 0.5 DELETE
+call :_ps_rule global transition_animation_scale max 0.5 0.5 1.0
 call :_ps_rule global animator_duration_scale max 0.5 0.5 1.0
 goto tw_ps_show
 
@@ -12541,17 +16403,18 @@ if not defined _ps_hz goto tw_ps_show
 if !_ps_hz! LEQ 60 echo  refresh rate                     !_ps_hz! Hz panel - nothing to lower
 if !_ps_hz! LEQ 60 goto tw_ps_show
 call :_ps_rule system peak_refresh_rate cap 60 60 DELETE
-:: The cap is max(min, peak), so a min above 60 goes to 0, its unset default (no floor).
-call :_ps_rule system min_refresh_rate max 60 0 k
+:: The cap is max(min, peak), so a min above 60 goes to 0, its unset default (no floor). Android
+:: reads the minimum from 11; on 10 it is left alone.
+if %SDK% GEQ 30 call :_ps_rule system min_refresh_rate max 60 0 k
 goto tw_ps_show
 
 :tw_ps_show
 echo.
 if not "!_ps_unr!"=="0" echo [%r%^^!%w%] !_ps_unr! key^(s^) got no answer from the phone and are left alone.
 if "!_ps_n!"=="0" goto tw_ps_none
-findstr /l /c:"|low_power_trigger_level|" "!PSF!" >nul 2>&1 && call :_ps_batt_notes
-findstr /l /c:"|font_scale|" "!PSF!" >nul 2>&1 && echo  [%b%i%w%] font_scale 1.3 can clip text in some apps.
-findstr /l /c:"|high_text_contrast_enabled|" "!PSF!" >nul 2>&1 && echo  [%b%i%w%] Some skins ignore high_text_contrast_enabled.
+(findstr /l /c:"|low_power_trigger_level|" <"!PSF!") >nul 2>&1 && call :_ps_batt_notes
+(findstr /l /c:"|font_scale|" <"!PSF!") >nul 2>&1 && echo  [%b%i%w%] font_scale 1.3 can clip text in some apps.
+(findstr /l /c:"|high_text_contrast_enabled|" <"!PSF!") >nul 2>&1 && echo  [%b%i%w%] Some skins ignore high_text_contrast_enabled.
 echo  !_ps_n! key^(s^) will change. The before_ profile is saved first.
 echo    [Y] Apply    [N] Cancel
 choice /c:YN /n >nul
@@ -12719,7 +16582,8 @@ call :logo
 echo.
 if not exist "!DCX_TMP!\" goto tw_prof_notmp
 call :_ra_key || goto tw_rearm_nokey
-echo  DCX can check one profile each time this phone connects after a reboot.
+echo  DCX can check one profile after this phone rebooted: when DCX starts, or when you leave
+echo  Wireless ADB. A reboot DCX itself sends is checked then too, not the moment the phone is back.
 echo  Keys that drifted are listed, and re-applied only after you press Y.
 echo.
 set "_ra_hdr=nothing is armed for this phone"
@@ -12741,6 +16605,12 @@ if "!ra!"=="3" goto tw_profile
 goto tw_rearm_ask
 
 :tw_rearm_pick
+set "_pf_from=1"
+
+:tw_rearm_pick_page
+:: A screen of its own, as Profiles' pick: the list is paged to fit the window.
+cls
+call :logo
 echo.
 call :_pf_list || goto tw_prof_none
 echo     %g%[%w%0%g%]%w% Back
@@ -12750,6 +16620,7 @@ set "RASEL=" & set /p RASEL="Arm which profile? >> "
 call :_noin RASEL || goto dcx_noinput
 if not defined RASEL goto tw_rearm_pick_ask
 if "!RASEL!"=="0" goto tw_rearm
+if /i "!RASEL!"=="M" call :_pf_more & goto tw_rearm_pick_page
 call :_pf_take RASEL || goto tw_rearm_pick_ask
 call :_ra_boot || goto tw_rearm_noboot
 if not exist "!PROFDIR!\rearm" mkdir "!PROFDIR!\rearm"
@@ -12759,8 +16630,8 @@ set "_ra_old="
 if exist "!RAB!" set /p "_ra_old=" <"!RAB!"
 if not "!_ra_old!"=="!_ra_boot!" goto tw_rearm_fail
 echo.
-echo  [%g%+%w%] Armed. After this phone reboots, DCX checks this copy of the profile when
-echo      it connects. Edited the profile since? Arm it again to refresh the copy.
+echo  [%g%+%w%] Armed. After this phone reboots, DCX checks this copy of the profile when DCX
+echo      starts or you leave Wireless ADB. Edited the profile since? Arm it again to refresh it.
 echo  Press any key . . .
 pause >nul
 goto tw_rearm
@@ -12807,6 +16678,43 @@ if !_upd! EQU 1 set "_upt=1 day, !_upt!"
 if !_upd! GTR 1 set "_upt=!_upd! days, !_upt!"
 exit /b
 
+:_cpu_line
+:: The load line under the logo, from the last Load: line of dumpsys cpuinfo. Phone text: read with
+:: delayed expansion off, so a ! or ^ in it stays a character (a FOR copy with it on expands !NAME! to
+:: this PC's variable, and so does the inner for /f, which trims a trailing CR), then shown from the
+:: variable, which an expansion does not scan again. N/A when the phone is silent.
+setlocal DisableDelayedExpansion
+set "_cpuv="
+for /f "tokens=2 delims=:" %%i in ('adb shell dumpsys cpuinfo ^<nul 2^>nul ^| findstr /C:"Load:"') do for /f "delims=" %%a in ("%%i") do set "_cpuv=%%a"
+setlocal EnableDelayedExpansion
+if defined _cpuv echo           [%g%+%w%]!_cpuv! LOAD
+if not defined _cpuv echo           [%g%+%w%]N/A LOAD
+endlocal
+endlocal
+exit /b
+
+:_brand_line
+:: Prints the brand line of Suggested bloatware and sets BRANDCAT: Xiaomi, Transsion, Samsung, Huawei
+:: or 0. Phone text: read with delayed expansion off, so a ! in it stays a character, and matched by
+:: substitution, never a percent read or a pipe to findstr - either lets cmd parse it as code. The
+:: substitution drops the word in any case, so a changed string is a match; later groups win. A
+:: double quote goes first: inside an if it would end the batch.
+setlocal DisableDelayedExpansion
+set "BRAND=" & set "MANU="
+for /f delims^=^ eol^= %%i in ('adb shell getprop ro.product.brand 2^>nul ^<nul') do for /f delims^=^ eol^= %%j in ("%%i") do set "BRAND=%%j"
+for /f delims^=^ eol^= %%i in ('adb shell getprop ro.product.manufacturer 2^>nul ^<nul') do for /f delims^=^ eol^= %%j in ("%%i") do set "MANU=%%j"
+setlocal EnableDelayedExpansion
+echo  Detected brand: !BRAND!   manufacturer: !MANU!
+set "_bc=0"
+set "_bm=!BRAND! !MANU!"
+set "_bm=!_bm:"=!"
+for %%k in (xiaomi redmi poco) do if not "!_bm:%%k=!"=="!_bm!" set "_bc=Xiaomi"
+for %%k in (tecno infinix itel transsion) do if not "!_bm:%%k=!"=="!_bm!" set "_bc=Transsion"
+for %%k in (samsung) do if not "!_bm:%%k=!"=="!_bm!" set "_bc=Samsung"
+for %%k in (huawei honor) do if not "!_bm:%%k=!"=="!_bm!" set "_bc=Huawei"
+endlocal & endlocal & set "BRANDCAT=%_bc%"
+exit /b
+
 :_phone_sn
 :: _psn = the phone's own serial (ro.serialno), the same over USB and Wi-Fi; empty and errorlevel 1
 :: when it is missing, unknown, longer than 64 or holds anything but letters, digits, . _ -.
@@ -12830,8 +16738,8 @@ exit /b 0
 :: serial, DCX_RETARGET = the connection in use, which the file then restores to. Else empty.
 set "DCX_RETARGET="
 set "_rtw=" & set "_rtp=" & set "_rth="
-for /f "tokens=3" %%s in ('findstr /b /c:":: DCX_DEVICE " "%%%~1%%" 2^>nul') do set "_rtw=%%s"
-for /f "tokens=3" %%s in ('findstr /b /c:":: DCX_PHONE " "%%%~1%%" 2^>nul') do set "_rtp=%%s"
+for /f "tokens=3" %%s in ('^(findstr /b /c:":: DCX_DEVICE " ^<"%%%~1%%"^) 2^>nul') do set "_rtw=%%s"
+for /f "tokens=3" %%s in ('^(findstr /b /c:":: DCX_PHONE " ^<"%%%~1%%"^) 2^>nul') do set "_rtp=%%s"
 if not defined _rtw exit /b 0
 if not defined _rtp exit /b 0
 for /f "delims=" %%s in ('adb get-serialno 2^>nul') do set "_rth=%%s"
@@ -12921,14 +16829,13 @@ timeout /t 3 /nobreak >nul
 exit /b
 
 :_ra_st_unr
-echo [%y%WARN%w%] Some keys could not be read - DCX checks again the next time it connects.
+echo [%y%WARN%w%] Some keys could not be read - DCX checks again at its next check.
 timeout /t 3 /nobreak >nul
 exit /b
 :: ===================================================================
 :: Tier 3: QS tile editor and assorted device tweaks. The battery saver trigger key is
 :: low_power_trigger_level, not the constant name LOW_POWER_MODE_TRIGGER_LEVEL.
 :: ===================================================================
-
 :tw_qs
 cls
 title Quick Settings Tiles
@@ -12937,6 +16844,9 @@ echo.
 set "QSCUR="
 call :_tw_wb_get secure sysui_qs_tiles QSCUR QSODD
 if "!QSCUR!"=="null" echo    (null = the device is using its built-in default list)
+:: An empty list holds nothing to add to or pick from, as with the default one.
+set "QSEMP=!_wbemp!"
+if defined QSEMP set "QSCUR=null"
 echo.
 echo  The order here is the order they appear. Android ships more tiles than
 echo  it shows - this is how you reach them. Unknown names are dropped by
@@ -13018,11 +16928,12 @@ goto tw_qs_addgo
 :tw_qs_addgo
 if defined QSODD goto tw_qs_odd
 if not defined QSCUR goto tw_qs_unread
+:: A refused add records no undo.
+if "!QSCUR!"=="null" goto _tw_qs_addnull
 call :_tw_undo_add secure sysui_qs_tiles
 :: Rebuild, not append: drop the spec first so adding an existing tile moves it.
 :: OEM lists hold custom tokens with parens a plain for breaks on, so :_tw_qs_enum splits them.
 set "QSNEW="
-if "!QSCUR!"=="null" goto _tw_qs_addnull
 call :_tw_qs_enum
 :: No tokens from a set list means the split failed: adding now would leave one tile, so refuse.
 if "!QSN!"=="0" goto _tw_qs_nosplit
@@ -13055,7 +16966,8 @@ goto tw_qs
 :_tw_qs_addnull
 :: Unset sysui_qs_tiles means an unreadable default list; adding would leave one tile, so refuse.
 echo.
-echo  %y%The panel is still on the device default%w% - sysui_qs_tiles is not set,
+if defined QSEMP echo  %y%The panel is on the device default%w% - sysui_qs_tiles is empty,
+if not defined QSEMP echo  %y%The panel is still on the device default%w% - sysui_qs_tiles is not set,
 echo  so there is no list to add to. Adding a tile now would replace the whole
 echo  panel with just that one tile, which is why it is refused.
 echo.
@@ -13107,6 +17019,8 @@ goto tw_qs
 :: fall in 0x80-0x9F. In: _UDA older file, _UDB newer file, _UDO output, _UDM new or add. Paths go
 :: by environment. PowerShell resets the code page on exit, so 65001 is set again.
 set "DCX_UDA=!_UDA!" & set "DCX_UDB=!_UDB!" & set "DCX_UDO=!_UDO!" & set "DCX_UDM=!_UDM!"
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
 powershell -NoProfile -Command "$u=New-Object Text.UTF8Encoding $false; try{ $a=[IO.File]::ReadAllLines($env:DCX_UDA,$u); $b=[IO.File]::ReadAllLines($env:DCX_UDB,$u) }catch{ $o=@('Could not compare: '+$_.Exception.Message) ; if($env:DCX_UDM -eq 'add'){ [IO.File]::AppendAllLines($env:DCX_UDO,[string[]]$o,$u) }else{ [IO.File]::WriteAllLines($env:DCX_UDO,[string[]]$o,$u) }; exit 2 }; $ha=[Collections.Generic.HashSet[string]]::new([string[]]$a); $hb=[Collections.Generic.HashSet[string]]::new([string[]]$b); $ra=[Collections.Generic.List[string]]::new(); $rb=[Collections.Generic.List[string]]::new(); $n=0; foreach($l in $a){ $n++; if(-not $hb.Contains($l)){ $ra.Add(('{0,6}: {1}' -f $n,$l)) } }; $n=0; foreach($l in $b){ $n++; if(-not $ha.Contains($l)){ $rb.Add(('{0,6}: {1}' -f $n,$l)) } }; $o=[Collections.Generic.List[string]]::new(); if($ra.Count -eq 0 -and $rb.Count -eq 0){ $o.Add('No differences.') } else{ $o.Add('Only in the older file, '+[IO.Path]::GetFileName($env:DCX_UDA)+':'); if($ra.Count){ $o.AddRange($ra) }else{ $o.Add('       none') }; $o.Add(''); $o.Add('Only in the newer file, '+[IO.Path]::GetFileName($env:DCX_UDB)+':'); if($rb.Count){ $o.AddRange($rb) }else{ $o.Add('       none') } }; if($env:DCX_UDM -eq 'add'){ [IO.File]::AppendAllLines($env:DCX_UDO,[string[]]$o,$u) }else{ [IO.File]::WriteAllLines($env:DCX_UDO,[string[]]$o,$u) }"
 chcp 65001 >nul
 set "DCX_UDA=" & set "DCX_UDB=" & set "DCX_UDO=" & set "DCX_UDM="
@@ -13154,14 +17068,14 @@ if not exist "!_ppd!\" exit /b 0
 echo  Looking for "!_pp_t!" on the phone...
 :: --user 0 always: from Android 13 a bare list merges every user, a work profile included.
 adb shell "pm list packages --user 0 && echo _DCXEND" <nul >"!_ppd!\inst.txt" 2>nul
-findstr /c:"_DCXEND" "!_ppd!\inst.txt" >nul 2>&1 || goto _pkg_pick_noans
+(findstr /c:"_DCXEND" <"!_ppd!\inst.txt") >nul 2>&1 || goto _pkg_pick_noans
 call :_pp_list inst
 set "_pp_src=inst.ok"
 if /i not "!_pp_sc!"=="removed" goto _pkg_pick_exact
 :: -u adds the packages removed for this user with their data kept; the difference is what
 :: install-existing can bring back. The .ok files hold checked names only, so plain reads are safe.
 adb shell "pm list packages -u --user 0 && echo _DCXEND" <nul >"!_ppd!\all.txt" 2>nul
-findstr /c:"_DCXEND" "!_ppd!\all.txt" >nul 2>&1 || goto _pkg_pick_noans
+(findstr /c:"_DCXEND" <"!_ppd!\all.txt") >nul 2>&1 || goto _pkg_pick_noans
 call :_pp_list all
 for /f "delims==" %%v in ('set _ppI_ 2^>nul') do set "%%v="
 for /f "usebackq delims=" %%n in ("!_ppd!\inst.ok") do set "_ppI_%%n=1"
@@ -13172,10 +17086,10 @@ for /f "delims==" %%v in ('set _ppI_ 2^>nul') do set "%%v="
 set "_pp_src=removed.ok"
 
 :_pkg_pick_exact
-findstr /x /c:"!_pp_t!" "!_ppd!\!_pp_src!" >nul 2>&1 && exit /b 0
+(findstr /x /c:"!_pp_t!" <"!_ppd!\!_pp_src!") >nul 2>&1 && exit /b 0
 for /f "delims==" %%v in ('set _pp_m[ 2^>nul') do set "%%v="
 set "_pp_n=0"
-"%SystemRoot%\System32\sort.exe" "!_ppd!\!_pp_src!" /o "!_ppd!\sorted.ok" >nul 2>&1
+("%SystemRoot%\System32\sort.exe" <"!_ppd!\!_pp_src!") >"!_ppd!\sorted.ok" 2>nul || del "!_ppd!\sorted.ok" >nul 2>&1
 if not exist "!_ppd!\sorted.ok" copy /y "!_ppd!\!_pp_src!" "!_ppd!\sorted.ok" >nul 2>&1
 :: Substitution ignores case, so a changed copy means the name holds the typed text.
 for /f "usebackq delims=" %%n in ("!_ppd!\sorted.ok") do (
@@ -13221,7 +17135,7 @@ exit /b 1
 :: every line, so phone text never reaches a variable unchecked; a per-line call took 25 ms a line,
 :: half a minute on a phone with 1200 apps. find first re-terminates adb's LF-only lines for /x.
 find /v "" <"!_ppd!\%~1.txt" >"!_ppd!\%~1.crlf" 2>nul
-findstr /r /x /c:"package:[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ][abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.]*" "!_ppd!\%~1.crlf" >"!_ppd!\%~1.flt" 2>nul
+(findstr /r /x /c:"package:[abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ][abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.]*" <"!_ppd!\%~1.crlf") >"!_ppd!\%~1.flt" 2>nul
 type nul >"!_ppd!\%~1.ok"
 for /f "usebackq tokens=1,* delims=:" %%a in ("!_ppd!\%~1.flt") do >>"!_ppd!\%~1.ok" echo(%%b
 exit /b
@@ -13233,6 +17147,8 @@ set "QSN=0"
 if not defined QSCUR exit /b
 if /i "!QSCUR!"=="null" exit /b
 set "_qs_tmp=!DCX_TMP!\qs_tokens.txt"
+:: Start PowerShell at 437: at 65001 it switches a classic console to a raster font (box lines show ?).
+chcp 437 >nul <nul
 powershell -NoProfile -Command "$s=$env:QSCUR; if([string]::IsNullOrEmpty($s)){exit 0}; $d=0; $c=''; $l=New-Object System.Collections.Generic.List[string]; foreach($ch in $s.ToCharArray()){ if($ch -eq [char]'('){$d++} elseif($ch -eq [char]')'){$d--} elseif($ch -eq [char]',' -and $d -eq 0){ [void]$l.Add($c); $c=''; continue }; $c+=$ch }; if($c.Length -gt 0){[void]$l.Add($c)}; $l | Set-Content -LiteralPath $env:_qs_tmp -Encoding ascii"
 :: PowerShell resets the console code page on exit: restore it here, not via the caller's redraw.
 chcp 65001 >nul
@@ -13261,8 +17177,8 @@ adb shell "settings put secure sysui_qs_tiles '!_sv!'" <nul
 exit /b
 
 :tw_qs_empty
-echo  The device is on its default list - nothing to remove yet.
-echo  Add a tile first, which writes the full list out.
+echo  The device is on its default list - nothing to remove yet. Edit Quick Settings once on the
+echo  phone ^(pull down the shade, tap the pencil, move any tile^): SystemUI then writes the list out.
 timeout /t 3 /nobreak >nul
 goto tw_qs
 
@@ -13322,15 +17238,15 @@ set "CG3="
 for /f "delims=" %%i in ('adb shell settings get secure camera_double_tap_power_gesture_disabled 2^>nul ^<nul') do set "CG1=%%i"
 for /f "delims=" %%i in ('adb shell settings get secure camera_double_twist_to_flip_enabled 2^>nul ^<nul') do set "CG2=%%i"
 for /f "delims=" %%i in ('adb shell settings get secure camera_gesture_disabled 2^>nul ^<nul') do set "CG3=%%i"
-if "!CG1!"=="" set "CG1=null"
-if "!CG2!"=="" set "CG2=null"
-if "!CG3!"=="" set "CG3=null"
+if "!CG1!"=="" call :_sg_show secure camera_double_tap_power_gesture_disabled CG1
+if "!CG2!"=="" call :_sg_show secure camera_double_twist_to_flip_enabled CG2
+if "!CG3!"=="" call :_sg_show secure camera_gesture_disabled CG3
 set "CG1=!CG1:"=!"
 set "CG2=!CG2:"=!"
 set "CG3=!CG3:"=!"
 echo  camera_double_tap_power_gesture_disabled = "!CG1!"   (1 = gesture off)
 echo  camera_double_twist_to_flip_enabled      = "!CG2!"   (1 = twist flips camera)
-echo  camera_gesture_disabled                  = "!CG3!"   (1 = lift-to-launch off)
+echo  camera_gesture_disabled                  = "!CG3!"   (1 = camera-launch gesture off)
 echo.
 echo  Note the naming: two of these are _disabled, one is _enabled, so 1
 echo  means opposite things. The menu below says what it does, not the value.
@@ -13366,17 +17282,22 @@ cls
 title Charging Sounds
 call :logo
 echo.
+:: Android 10 moved both keys to Secure (PowerManager reads Secure from 10, Global before). The shell
+:: writes the namespace it is given, so a Global write on 10+ is a row nothing reads.
+set "_chns=global"
+if !SDK! GEQ 29 set "_chns=secure"
 set "CH1="
 set "CH2="
-for /f "delims=" %%i in ('adb shell settings get global charging_sounds_enabled 2^>nul ^<nul') do set "CH1=%%i"
-for /f "delims=" %%i in ('adb shell settings get global charging_vibration_enabled 2^>nul ^<nul') do set "CH2=%%i"
-if "!CH1!"=="" set "CH1=null"
-if "!CH2!"=="" set "CH2=null"
+for /f "delims=" %%i in ('adb shell settings get !_chns! charging_sounds_enabled 2^>nul ^<nul') do set "CH1=%%i"
+for /f "delims=" %%i in ('adb shell settings get !_chns! charging_vibration_enabled 2^>nul ^<nul') do set "CH2=%%i"
+if "!CH1!"=="" call :_sg_show !_chns! charging_sounds_enabled CH1
+if "!CH2!"=="" call :_sg_show !_chns! charging_vibration_enabled CH2
 set "CH1=!CH1:"=!"
 set "CH2=!CH2:"=!"
-echo  charging_sounds_enabled    (global) = "!CH1!"
-echo  charging_vibration_enabled (global) = "!CH2!"
+echo  charging_sounds_enabled    (!_chns!) = "!CH1!"
+echo  charging_vibration_enabled (!_chns!) = "!CH2!"
 echo  The chirp and buzz when you plug in. 1 = on, 0 = off.
+if "!_chns!"=="secure" echo  Android 10+ reads these from Secure; Reset also clears the Global copies an older DCX wrote.
 echo.
 echo    %g%[%w%1%g%]%w% Sound off
 echo    %g%[%w%2%g%]%w% Sound on
@@ -13387,10 +17308,10 @@ echo    %g%[%w%6%g%]%w% Back
 set "CHTOK=" & set /p CHTOK="Choose An Option >> "
 call :_noin CHTOK || goto dcx_noinput
 if not defined CHTOK goto tw_chg
-if "!CHTOK!"=="1" (call :_tw_undo_add global charging_sounds_enabled & adb shell settings put global charging_sounds_enabled 0 <nul & goto tw_chg)
-if "!CHTOK!"=="2" (call :_tw_undo_add global charging_sounds_enabled & adb shell settings put global charging_sounds_enabled 1 <nul & goto tw_chg)
-if "!CHTOK!"=="3" (call :_tw_undo_add global charging_vibration_enabled & adb shell settings put global charging_vibration_enabled 0 <nul & goto tw_chg)
-if "!CHTOK!"=="4" (call :_tw_undo_add global charging_vibration_enabled & adb shell settings put global charging_vibration_enabled 1 <nul & goto tw_chg)
+if "!CHTOK!"=="1" (call :_tw_undo_add !_chns! charging_sounds_enabled & adb shell settings put !_chns! charging_sounds_enabled 0 <nul & goto tw_chg)
+if "!CHTOK!"=="2" (call :_tw_undo_add !_chns! charging_sounds_enabled & adb shell settings put !_chns! charging_sounds_enabled 1 <nul & goto tw_chg)
+if "!CHTOK!"=="3" (call :_tw_undo_add !_chns! charging_vibration_enabled & adb shell settings put !_chns! charging_vibration_enabled 0 <nul & goto tw_chg)
+if "!CHTOK!"=="4" (call :_tw_undo_add !_chns! charging_vibration_enabled & adb shell settings put !_chns! charging_vibration_enabled 1 <nul & goto tw_chg)
 if "!CHTOK!"=="5" goto tw_chg_reset
 if "!CHTOK!"=="6" goto tw_more
 goto tw_chg
@@ -13400,6 +17321,11 @@ call :_tw_undo_add global charging_sounds_enabled
 call :_tw_undo_add global charging_vibration_enabled
 adb shell settings delete global charging_sounds_enabled >nul 2>&1 <nul
 adb shell settings delete global charging_vibration_enabled >nul 2>&1 <nul
+if not "!_chns!"=="secure" goto tw_chg
+call :_tw_undo_add secure charging_sounds_enabled
+call :_tw_undo_add secure charging_vibration_enabled
+adb shell settings delete secure charging_sounds_enabled >nul 2>&1 <nul
+adb shell settings delete secure charging_vibration_enabled >nul 2>&1 <nul
 goto tw_chg
 
 :tw_stor
@@ -13411,33 +17337,33 @@ set "STP="
 set "STB="
 for /f "delims=" %%i in ('adb shell settings get global sys_storage_threshold_percentage 2^>nul ^<nul') do set "STP=%%i"
 for /f "delims=" %%i in ('adb shell settings get global sys_storage_threshold_max_bytes 2^>nul ^<nul') do set "STB=%%i"
-if "!STP!"=="" set "STP=null"
-if "!STB!"=="" set "STB=null"
+if "!STP!"=="" call :_sg_show global sys_storage_threshold_percentage STP
+if "!STB!"=="" call :_sg_show global sys_storage_threshold_max_bytes STB
 set "STP=!STP:"=!"
 set "STB=!STB:"=!"
-echo  sys_storage_threshold_percentage (global) = "!STP!"   (default 10)
-echo  sys_storage_threshold_max_bytes  (global) = "!STB!"   (caps the above)
+echo  sys_storage_threshold_percentage (global) = "!STP!"   (null = 5, or 10 before Android 8)
+echo  sys_storage_threshold_max_bytes  (global) = "!STB!"   (null = 524288000, 500 MB)
 echo.
-echo  When free space drops below the percentage, Android nags and starts
-echo  refusing installs. On a 512 GB phone the stock 10%% means it panics
-echo  with 50 GB free. The max_bytes cap is the sane fix: whichever is
-echo  smaller wins.
+echo  Android warns that storage is running out, and refuses installs, below whichever is smaller:
+echo  that percentage of the phone's storage, or max_bytes. Stock that is 500 MB free on any phone
+echo  over 10 GB, so there the percentage changes nothing. A lower max_bytes warns later, leaving
+echo  less room for updates and app data before the phone is full; a higher one warns sooner.
 echo.
-echo    %g%[%w%1%g%]%w% Percentage: 10 (stock)
-echo    %g%[%w%2%g%]%w% Percentage: 5
-echo    %g%[%w%3%g%]%w% Percentage: 2
-echo    %g%[%w%4%g%]%w% Cap the warning at 2 GB free  (max_bytes)
-echo    %g%[%w%5%g%]%w% Cap the warning at 5 GB free  (max_bytes)
+echo    %g%[%w%1%g%]%w% Percentage: 5 (stock)
+echo    %g%[%w%2%g%]%w% Percentage: 2 (only matters on a phone under 25 GB)
+echo    %g%[%w%3%g%]%w% Percentage: 1 (only matters under 50 GB)
+echo    %g%[%w%4%g%]%w% Warn at 250 MB free  (max_bytes)
+echo    %g%[%w%5%g%]%w% Warn at 100 MB free  (max_bytes)
 echo    %g%[%w%6%g%]%w% Reset both to device default
 echo    %g%[%w%7%g%]%w% Back
 set "st=" & set /p st="Choose An Option >> "
 call :_noin st || goto dcx_noinput
 if not defined st goto tw_stor
-if "!st!"=="1" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 10 <nul & goto tw_stor)
-if "!st!"=="2" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 5 <nul & goto tw_stor)
-if "!st!"=="3" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 2 <nul & goto tw_stor)
-if "!st!"=="4" (call :_tw_undo_add global sys_storage_threshold_max_bytes & adb shell settings put global sys_storage_threshold_max_bytes 2147483648 <nul & goto tw_stor)
-if "!st!"=="5" (call :_tw_undo_add global sys_storage_threshold_max_bytes & adb shell settings put global sys_storage_threshold_max_bytes 5368709120 <nul & goto tw_stor)
+if "!st!"=="1" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 5 <nul & goto tw_stor)
+if "!st!"=="2" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 2 <nul & goto tw_stor)
+if "!st!"=="3" (call :_tw_undo_add global sys_storage_threshold_percentage & adb shell settings put global sys_storage_threshold_percentage 1 <nul & goto tw_stor)
+if "!st!"=="4" (call :_tw_undo_add global sys_storage_threshold_max_bytes & adb shell settings put global sys_storage_threshold_max_bytes 262144000 <nul & goto tw_stor)
+if "!st!"=="5" (call :_tw_undo_add global sys_storage_threshold_max_bytes & adb shell settings put global sys_storage_threshold_max_bytes 104857600 <nul & goto tw_stor)
 if "!st!"=="6" goto tw_stor_reset
 if "!st!"=="7" goto tw_more
 goto tw_stor
@@ -13456,7 +17382,7 @@ call :logo
 echo.
 set "BSV="
 for /f "delims=" %%i in ('adb shell settings get global low_power_trigger_level 2^>nul ^<nul') do set "BSV=%%i"
-if "!BSV!"=="" set "BSV=null"
+if "!BSV!"=="" call :_sg_show global low_power_trigger_level BSV
 set "BSV=!BSV:"=!"
 echo  low_power_trigger_level (global) = "!BSV!" %%   (0/null = never auto-on)
 echo.
@@ -13515,8 +17441,8 @@ set "FW1="
 set "FW2="
 for /f "delims=" %%i in ('adb shell settings get global enable_freeform_support 2^>nul ^<nul') do set "FW1=%%i"
 for /f "delims=" %%i in ('adb shell settings get global force_resizable_activities 2^>nul ^<nul') do set "FW2=%%i"
-if "!FW1!"=="" set "FW1=null"
-if "!FW2!"=="" set "FW2=null"
+if "!FW1!"=="" call :_sg_show global enable_freeform_support FW1
+if "!FW2!"=="" call :_sg_show global force_resizable_activities FW2
 set "FW1=!FW1:"=!"
 set "FW2=!FW2:"=!"
 echo  enable_freeform_support    (global) = "!FW1!"
@@ -13556,9 +17482,9 @@ if errorlevel 2 goto tw_free
 if not errorlevel 1 goto tw_free
 adb reboot <nul
 timeout /t 1 /nobreak > nul
-:: Disconnect only this phone, and only on Wi-Fi, as the main Reboot does.
-if not defined ANDROID_SERIAL goto tw_free
-if "!ANDROID_SERIAL!"=="!ANDROID_SERIAL::=!" goto tw_free
+:: Disconnect only this phone, and only on Wi-Fi - its ip:port or the network name Wireless ADB
+:: connects by - as the main Reboot does.
+call :_wifi_ser ANDROID_SERIAL || goto tw_free
 adb disconnect !ANDROID_SERIAL!
 goto tw_free
 
@@ -13576,7 +17502,7 @@ call :logo
 echo.
 set "ILV="
 for /f "delims=" %%i in ('adb shell settings get global default_install_location 2^>nul ^<nul') do set "ILV=%%i"
-if "!ILV!"=="" set "ILV=null"
+if "!ILV!"=="" call :_sg_show global default_install_location ILV
 set "ILV=!ILV:"=!"
 echo  default_install_location (global) = "!ILV!"
 echo    0/null = let the system decide, 1 = internal, 2 = external
@@ -13615,15 +17541,18 @@ call :_tw_askkey
 if not defined EXP_KEY goto settools
 set "WATCH_NS=!EXP_NS!"
 set "WATCH_KEY=!EXP_KEY!"
-set "WATCH_PREV="
-for /f "delims=" %%i in ('adb shell settings get !WATCH_NS! !WATCH_KEY! 2^>nul ^<nul') do set "WATCH_PREV=%%i"
-:: Android prints null for an unset key, so an empty read means no answer: no baseline yet.
+set "WATCH_PREV=" & set "WATCH_HAVE="
+for /f delims^=^ eol^= %%i in ('adb shell settings get !WATCH_NS! !WATCH_KEY! 2^>nul ^<nul') do set "WATCH_PREV=%%i"
+:: Android prints null for an unset key and an empty line for "", which :_sg_empty tells from no
+:: answer: no answer means no baseline yet.
+if defined WATCH_PREV set "WATCH_HAVE=1"
+if not defined WATCH_PREV call :_sg_empty !WATCH_NS! !WATCH_KEY! && set "WATCH_HAVE=1"
 set "WATCH_QUIET="
 if defined WATCH_PREV set "WATCH_PREV=!WATCH_PREV:"=!"
 echo.
 echo  Watching %g%!WATCH_NS!/!WATCH_KEY!%w%
-if defined WATCH_PREV echo  Baseline: "!WATCH_PREV!"
-if not defined WATCH_PREV echo  The phone did not answer yet - the baseline is its first answer.
+if defined WATCH_HAVE echo  Baseline: "!WATCH_PREV!"
+if not defined WATCH_HAVE echo  The phone did not answer yet - the baseline is its first answer.
 echo  Flip the toggle on the device now...
 echo.
 
@@ -13636,11 +17565,13 @@ pause >nul
 goto settools
 
 :_tw_watch_poll
-set "WATCH_NOW="
-for /f "delims=" %%i in ('adb shell settings get !WATCH_NS! !WATCH_KEY! 2^>nul ^<nul') do set "WATCH_NOW=%%i"
-if not defined WATCH_NOW goto _tw_watch_noans
-set "WATCH_NOW=!WATCH_NOW:"=!"
-if not defined WATCH_PREV (set "WATCH_PREV=!WATCH_NOW!" & echo  Baseline: "!WATCH_NOW!" & goto _tw_watch_loop)
+set "WATCH_NOW=" & set "WATCH_GOT="
+for /f delims^=^ eol^= %%i in ('adb shell settings get !WATCH_NS! !WATCH_KEY! 2^>nul ^<nul') do set "WATCH_NOW=%%i"
+if defined WATCH_NOW set "WATCH_GOT=1"
+if not defined WATCH_NOW call :_sg_empty !WATCH_NS! !WATCH_KEY! && set "WATCH_GOT=1"
+if not defined WATCH_GOT goto _tw_watch_noans
+if defined WATCH_NOW set "WATCH_NOW=!WATCH_NOW:"=!"
+if not defined WATCH_HAVE (set "WATCH_HAVE=1" & set "WATCH_PREV=!WATCH_NOW!" & echo  Baseline: "!WATCH_NOW!" & goto _tw_watch_loop)
 if "!WATCH_NOW!"=="!WATCH_PREV!" goto _tw_watch_loop
 echo.
 echo  [%g%+%w%] Value changed:
@@ -13673,7 +17604,9 @@ echo    %g%[%w%2%g%]%w% Settings snapshot and diff
 echo    %g%[%w%3%g%]%w% Profiles - save, check, apply, goal presets
 echo    %g%[%w%4%g%]%w% Watch a key - poll while you flip a toggle
 echo    %g%[%w%5%g%]%w% Back to main menu
+if defined _AN call :_anim_go
 set "sx=" & set /p sx="Choose An Option >> "
+if defined _AN call :_anim_stop
 call :_noin sx || goto dcx_noinput
 if not defined sx goto settools
 if "!sx!"=="1" goto tw_explorer
@@ -13996,7 +17929,7 @@ set "_dx_log=!DCX_TMP!\bgdex.txt"
 adb shell pm art dexopt-packages -r bg-dexopt <nul > "!_dx_log!" 2>&1
 set "_dx_rc=!errorlevel!"
 :: If the command itself is unavailable, fall back to the legacy job.
-findstr /I /C:"Unknown command" /C:"Usage:" "!_dx_log!" > nul && goto _bgdex_fallback
+(findstr /I /C:"Unknown command" /C:"Usage:" <"!_dx_log!") > nul && goto _bgdex_fallback
 :: API 34+ passes the phone's exit code back; any other code (a dropped cable is one) is a failure.
 if not "!_dx_rc!"=="0" goto _bgdex_failed
 :: ART Service prints a line per package: show counts and only the failure lines.
@@ -14023,7 +17956,7 @@ if not "%_dx_fail%"=="0" (
     echo.
     echo   Failed entries ^(first 15^):
     set "_dx_shown=0"
-    for /f "delims=" %%L in ('findstr /I /C:"FAILED" "%%_dx_log%%" 2^>nul') do (
+    for /f "delims=" %%L in ('^(findstr /I /C:"FAILED" ^<"%%_dx_log%%"^) 2^>nul') do (
         set /a _dx_shown+=1
         if !_dx_shown! LEQ 15 echo     %%L
     )
@@ -14141,4 +18074,616 @@ exit /b
 ::LIB~i05~8~c~26~am start -a android.settings.MANAGE_UNKNOWN_APP_SOURCES -d package:{PKG}~Open the Install unknown apps page for one app~Press Back on the phone
 ::LIB~i06~8~r~17~settings get global verifier_verify_adb_installs~Are adb installs scanned by Play Protect (1 or null = yes)~
 ::LIB~i07~8~c~17~settings put global verifier_verify_adb_installs 0~Skip the Play Protect scan of adb installs (lowers protection)~settings put global verifier_verify_adb_installs 1
+
+::QR~# DCX-neo: draws the QR code for Android's Pair device with QR code. This file is kept inside DCX-neo.bat
+::QR~# as prefixed comment lines and written out at run time, which is why it holds no double quote anywhere.
+::QR~# Reads DCX_QR_DIR (output folder); optional DCX_QR_NAME / DCX_QR_PASS (the test rig sets them, otherwise
+::QR~# random), DCX_QR_TEXT (another payload), DCX_QR_LEVEL (L or M, default L), DCX_QR_MASK (0-7 forces a
+::QR~# mask) and DCX_QR_DEBUG=1 (also writes qr_matrix.txt, one row of 0/1 per line) - the encoder test uses
+::QR~# them. Writes qr_half.txt (two module rows per text line, half-block glyphs), qr_big.txt (two characters
+::QR~# per module) and qr_meta.txt (name, password, payload, version, mask). The encoder is QR Code model 2,
+::QR~# byte mode, versions 1-5, checked against the qrcode library module for module.
+::QR~$ErrorActionPreference = 'Stop'
+::QR~# ---- browse mode: DCX_QR_BROWSE=1 asks for the pairing (or connect) service and writes qr_found.txt
+::QR~# (name<TAB>ipv4:port per address, plain names only) and qr_heard.txt (ip<TAB>what it announced, for the
+::QR~# timeout screen). The question goes out three ways, and every answer counts: by multicast from an
+::QR~# ordinary port on every IPv4 interface; by unicast to each address in DCX_QR_DIRECT (the phone's IP,
+::QR~# typed or remembered); and with DCX_QR_SWEEP=1 by unicast to every other host of this PC's private /24.
+::QR~# Each question asks for a unicast answer (QU bit): Android's responder then replies straight to the
+::QR~# asking address and port (MdnsRecordRepository.getReply, nsd_unicast_reply_enabled, on by default), so
+::QR~# a direct question needs no multicast either way and crosses a VM's NAT. Runs before the encoder below.
+::QR~# DCX_QR_MDNSPORT (the port asked directly) and DCX_QR_NOMCAST=1 (no multicast and no sweep: only the
+::QR~# addresses named are asked) are for the test rig.
+::QR~$svc = $env:DCX_QR_SVC; if (-not $svc) { $svc = '_adb-tls-pairing._tcp' }
+::QR~$svcFull = $svc + '.local'
+::QR~$pairFull = '_adb-tls-pairing._tcp.local'
+::QR~$connFull = '_adb-tls-connect._tcp.local'
+::QR~$group = [Net.IPAddress]::Parse('224.0.0.251')
+::QR~$mport = 5353; if ($env:DCX_QR_MDNSPORT) { $mport = [int]$env:DCX_QR_MDNSPORT }
+::QR~$heard = @{}
+::QR~
+::QR~function NameBytes([string]$n) {
+::QR~    $o = New-Object System.Collections.Generic.List[byte]
+::QR~    foreach ($l in $n.TrimEnd('.').Split('.')) { $b = [Text.Encoding]::UTF8.GetBytes($l); $o.Add([byte]$b.Length); $o.AddRange($b) }
+::QR~    $o.Add(0); return ,$o.ToArray()
+::QR~}
+::QR~function ReadName([byte[]]$b, [int]$pos, [ref]$next) {
+::QR~    # returns the labels; follows compression pointers; $next = position after the name at this level
+::QR~    $labels = New-Object System.Collections.Generic.List[string]
+::QR~    $p = $pos; $jumped = $false; $guard = 0
+::QR~    while ($p -lt $b.Length) {
+::QR~        $len = $b[$p]
+::QR~        if ($len -eq 0) { $p++; break }
+::QR~        if (($len -band 0xC0) -eq 0xC0) {
+::QR~            $ptr = (([int]$len -band 0x3F) -shl 8) -bor [int]$b[$p + 1]
+::QR~            if (-not $jumped) { $next.Value = $p + 2 }
+::QR~            $jumped = $true; $p = $ptr
+::QR~            if (++$guard -gt 50) { break }
+::QR~            continue
+::QR~        }
+::QR~        # a reserved label type (0x40-0xBF) or a label past the end: a broken packet, so stop here
+::QR~        if ($len -ge 0x40 -or $p + 1 + $len -gt $b.Length) { break }
+::QR~        $labels.Add([Text.Encoding]::UTF8.GetString($b, $p + 1, $len)); $p += 1 + $len
+::QR~    }
+::QR~    if (-not $jumped) { $next.Value = $p }
+::QR~    return ,$labels.ToArray()
+::QR~}
+::QR~function Packet([string[]]$names, [int]$type) {
+::QR~    # one query with every name as a question, each asking for a unicast answer (class IN with the QU bit)
+::QR~    $id = Get-Random -Minimum 1 -Maximum 65535
+::QR~    $pkt = New-Object System.Collections.Generic.List[byte]
+::QR~    $pkt.AddRange([byte[]]@(($id -shr 8), ($id -band 255), 0, 0, 0, $names.Count, 0, 0, 0, 0, 0, 0))
+::QR~    foreach ($n in $names) { $pkt.AddRange((NameBytes $n)); $pkt.AddRange([byte[]]@(0, $type, 0x80, 1)) }
+::QR~    return ,$pkt.ToArray()
+::QR~}
+::QR~function OwnAddresses {
+::QR~    $o = New-Object System.Collections.Generic.List[object]
+::QR~    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+::QR~        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+::QR~        foreach ($ua in $nic.GetIPProperties().UnicastAddresses) { if ($ua.Address.AddressFamily -eq 'InterNetwork') { $o.Add($ua) } }
+::QR~    }
+::QR~    return ,$o.ToArray()
+::QR~}
+::QR~function SweepAddresses {
+::QR~    # this PC's IPv4 addresses for the sweep: those on an adapter with an IPv4 default gateway (the home
+::QR~    # network) first, so virtual adapters listed before it cannot use up the addresses the sweep may ask
+::QR~    $first = New-Object System.Collections.Generic.List[object]; $rest = New-Object System.Collections.Generic.List[object]
+::QR~    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+::QR~        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+::QR~        $ipp = $nic.GetIPProperties(); $gw = $false
+::QR~        foreach ($g in $ipp.GatewayAddresses) { if ($g.Address.AddressFamily -eq 'InterNetwork' -and $g.Address.ToString() -ne '0.0.0.0') { $gw = $true } }
+::QR~        foreach ($ua in $ipp.UnicastAddresses) { if ($ua.Address.AddressFamily -eq 'InterNetwork') { if ($gw) { $first.Add($ua) } else { $rest.Add($ua) } } }
+::QR~    }
+::QR~    $first.AddRange($rest); return ,$first.ToArray()
+::QR~}
+::QR~function HostsOf([string]$ip, [int]$len) {
+::QR~    # the other hosts of a private IPv4 network: the whole network from /24 to /30, the /24 around the
+::QR~    # address for a wider one, nothing for a public address
+::QR~    $o = New-Object System.Collections.Generic.List[string]
+::QR~    $b = [Net.IPAddress]::Parse($ip).GetAddressBytes()
+::QR~    $private = ($b[0] -eq 10) -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168)
+::QR~    if (-not $private -or $len -gt 30) { return ,$o.ToArray() }
+::QR~    if ($len -lt 24) { $len = 24 }
+::QR~    $size = [int][Math]::Pow(2, 32 - $len)
+::QR~    $net = [int]$b[3] - ([int]$b[3] % $size)
+::QR~    for ($h = $net + 1; $h -lt $net + $size - 1; $h++) { if ($h -ne [int]$b[3]) { $o.Add(('{0}.{1}.{2}.{3}' -f $b[0], $b[1], $b[2], $h)) } }
+::QR~    return ,$o.ToArray()
+::QR~}
+::QR~function Heard([string]$ip, [string]$what) {
+::QR~    if (-not $heard.ContainsKey($ip)) { $heard[$ip] = New-Object System.Collections.Generic.List[string] }
+::QR~    if ($what -and -not $heard[$ip].Contains($what)) { $heard[$ip].Add($what) }
+::QR~}
+::QR~function Query([string[]]$names, [int]$type, [int]$waitMs, [string[]]$targets) {
+::QR~    # sends the question to the group from every usable IPv4 address and to each target by unicast;
+::QR~    # collects every reply for $waitMs as (bytes, sender address)
+::QR~    $bytes = Packet $names $type
+::QR~    $clients = New-Object System.Collections.Generic.List[object]
+::QR~    if ($env:DCX_QR_NOMCAST -ne '1') {
+::QR~        foreach ($ua in (OwnAddresses)) {
+::QR~            try {
+::QR~                $c = New-Object Net.Sockets.UdpClient
+::QR~                $c.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::Socket, [Net.Sockets.SocketOptionName]::ReuseAddress, $true)
+::QR~                $c.Client.Bind((New-Object Net.IPEndPoint $ua.Address, 0))
+::QR~                $c.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::MulticastInterface, $ua.Address.GetAddressBytes())
+::QR~                $c.Client.SetSocketOption([Net.Sockets.SocketOptionLevel]::IP, [Net.Sockets.SocketOptionName]::MulticastTimeToLive, 255)
+::QR~                [void]$c.Send($bytes, $bytes.Length, (New-Object Net.IPEndPoint $group, 5353))
+::QR~                $clients.Add($c)
+::QR~            } catch { }
+::QR~        }
+::QR~    }
+::QR~    if ($targets.Count -gt 0) {
+::QR~        try {
+::QR~            $u = New-Object Net.Sockets.UdpClient 0
+::QR~            # a host with nothing on the port answers ICMP unreachable, and Windows then fails the next
+::QR~            # Receive (WSAECONNRESET): SIO_UDP_CONNRESET off
+::QR~            try { [void]$u.Client.IOControl(-1744830452, [byte[]]@(0, 0, 0, 0), $null) } catch { }
+::QR~            $k = 0
+::QR~            foreach ($t in $targets) {
+::QR~                try { [void]$u.Send($bytes, $bytes.Length, (New-Object Net.IPEndPoint ([Net.IPAddress]::Parse($t)), $mport)) } catch { }
+::QR~                if ((++$k % 64) -eq 0) { Start-Sleep -Milliseconds 20 }
+::QR~            }
+::QR~            $clients.Add($u)
+::QR~        } catch { }
+::QR~    }
+::QR~    $replies = New-Object System.Collections.Generic.List[object]
+::QR~    $sw = [Diagnostics.Stopwatch]::StartNew()
+::QR~    while ($sw.ElapsedMilliseconds -lt $waitMs) {
+::QR~        $got = $false
+::QR~        foreach ($c in $clients) {
+::QR~            while ($c.Available -gt 0) {
+::QR~                $ep = New-Object Net.IPEndPoint ([Net.IPAddress]::Any), 0
+::QR~                try { $d = $c.Receive([ref]$ep); $replies.Add(@($d, $ep.Address.ToString())); $got = $true } catch { break }
+::QR~            }
+::QR~        }
+::QR~        if (-not $got) { Start-Sleep -Milliseconds 50 }
+::QR~    }
+::QR~    foreach ($c in $clients) { $c.Close() }
+::QR~    return ,$replies.ToArray()
+::QR~}
+::QR~function Parse([byte[]]$b, [string]$src, $ptrs, $srvs, $as) {
+::QR~    if ($b.Length -lt 12) { return }
+::QR~    if (($b[2] -band 0x80) -eq 0) { return }            # not a response
+::QR~    Heard $src ''
+::QR~    # a [byte] keeps its type across -shl in PowerShell 5.1 and wraps to 0: widen to [int] first
+::QR~    $qd = ([int]$b[4] -shl 8) -bor [int]$b[5]; $an = ([int]$b[6] -shl 8) -bor [int]$b[7]; $ns = ([int]$b[8] -shl 8) -bor [int]$b[9]; $ar = ([int]$b[10] -shl 8) -bor [int]$b[11]
+::QR~    $p = 12
+::QR~    for ($i = 0; $i -lt $qd; $i++) { $n = 0; [void](ReadName $b $p ([ref]$n)); $p = $n + 4 }
+::QR~    for ($i = 0; $i -lt ($an + $ns + $ar); $i++) {
+::QR~        if ($p + 10 -gt $b.Length) { break }
+::QR~        $n = 0; $labels = ReadName $b $p ([ref]$n); $p = $n
+::QR~        $type = ([int]$b[$p] -shl 8) -bor [int]$b[$p + 1]; $rdlen = ([int]$b[$p + 8] -shl 8) -bor [int]$b[$p + 9]; $rd = $p + 10; $p = $rd + $rdlen
+::QR~        $name = ($labels -join '.')
+::QR~        if ($type -eq 12) {
+::QR~            $n2 = 0; $t = ReadName $b $rd ([ref]$n2)
+::QR~            if ($name -ieq $pairFull) { Heard $src 'pairing' } elseif ($name -ieq $connFull) { Heard $src 'connect' }
+::QR~            if ($name -ieq $svcFull) { $ptrs[($t -join '.')] = $t[0] }
+::QR~        }
+::QR~        elseif ($type -eq 33) { $n2 = 0; $t = ReadName $b ($rd + 6) ([ref]$n2); $srvs[$name] = @{ port = (([int]$b[$rd + 4] -shl 8) -bor [int]$b[$rd + 5]); target = ($t -join '.') } }
+::QR~        elseif ($type -eq 1 -and $rdlen -eq 4) { if (-not $as.ContainsKey($name)) { $as[$name] = New-Object System.Collections.Generic.List[string] }; $as[$name].Add(($b[$rd..($rd + 3)] -join '.')) }
+::QR~    }
+::QR~}
+::QR~if ($env:DCX_QR_BROWSE -eq '1') {
+::QR~    $ptrs = @{}; $srvs = @{}; $as = @{}
+::QR~    $own = @(OwnAddresses | ForEach-Object { $_.Address.ToString() })
+::QR~    $targets = New-Object System.Collections.Generic.List[string]
+::QR~    foreach ($t in ([string]$env:DCX_QR_DIRECT -split '[ ,;]+')) {
+::QR~        $a = $null
+::QR~        if ($t -match '^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$' -and [Net.IPAddress]::TryParse($t, [ref]$a) -and -not $targets.Contains($t)) { $targets.Add($t) }
+::QR~    }
+::QR~    $direct = $targets.Count
+::QR~    if ($env:DCX_QR_SWEEP -eq '1' -and $env:DCX_QR_NOMCAST -ne '1') {
+::QR~        foreach ($ua in (SweepAddresses)) { foreach ($t in (HostsOf $ua.Address.ToString() $ua.PrefixLength)) { if ($targets.Count -lt 1024 -and -not $targets.Contains($t) -and $own -notcontains $t) { $targets.Add($t) } } }
+::QR~    }
+::QR~    # the connect service rides along: a phone that announces only that has Wireless debugging on but
+::QR~    # no pairing screen open, which the timeout screen can say
+::QR~    $names = @($svcFull); if ($svcFull -ine $connFull) { $names += $connFull }
+::QR~    $sw = [Diagnostics.Stopwatch]::StartNew()
+::QR~    # one broken reply from any host must not end the search: each is parsed on its own
+::QR~    foreach ($r in (Query $names 12 1500 $targets.ToArray())) { try { Parse $r[0] $r[1] $ptrs $srvs $as } catch { } }
+::QR~    # anything the first answers left out: the instance's SRV, then its host's A, asked again the same
+::QR~    # ways, but directly only of the addresses that answered
+::QR~    $back = [string[]]@($heard.Keys)
+::QR~    foreach ($inst in @($ptrs.Keys)) { if (-not $srvs.ContainsKey($inst)) { foreach ($r in (Query @($inst) 33 1000 $back)) { try { Parse $r[0] $r[1] $ptrs $srvs $as } catch { } } } }
+::QR~    foreach ($inst in @($ptrs.Keys)) { if ($srvs.ContainsKey($inst)) { $h = $srvs[$inst].target; if (-not $as.ContainsKey($h)) { foreach ($r in (Query @($h) 1 1000 $back)) { try { Parse $r[0] $r[1] $ptrs $srvs $as } catch { } } } } }
+::QR~    $lines = New-Object System.Collections.Generic.List[string]
+::QR~    $want = $env:DCX_QR_WANT
+::QR~    foreach ($inst in $ptrs.Keys) {
+::QR~        if (-not $srvs.ContainsKey($inst)) { continue }
+::QR~        $h = $srvs[$inst].target; $port = $srvs[$inst].port
+::QR~        if (-not $as.ContainsKey($h)) { continue }
+::QR~        $label = $ptrs[$inst]
+::QR~        # a renamed instance (NSD appends a suffix on a name clash) is still the wanted one
+::QR~        if ($want -and $label.Length -gt $want.Length -and $label.Substring(0, $want.Length) -ieq $want) { $label = $want }
+::QR~        if ($label -notmatch '^[A-Za-z0-9._-]{1,64}$') { continue }
+::QR~        foreach ($ip in $as[$h]) { if ($ip -match '^\d+\.\d+\.\d+\.\d+$' -and -not $lines.Contains($label + [char]9 + $ip + ':' + $port)) { $lines.Add($label + [char]9 + $ip + ':' + $port) } }
+::QR~    }
+::QR~    # who answered at all, and with which of the two services: one line per address, for the timeout screen
+::QR~    $hl = New-Object System.Collections.Generic.List[string]
+::QR~    foreach ($ip in $heard.Keys) { if ($ip -match '^\d+\.\d+\.\d+\.\d+$') { $w = @($heard[$ip] | Sort-Object) -join ','; if (-not $w) { $w = 'other' }; $hl.Add($ip + [char]9 + $w) } }
+::QR~    # ASCII, no byte-order mark: a mark in front of the first name made it unequal to the name in the code
+::QR~    if ($env:DCX_QR_DIR) {
+::QR~        [IO.File]::WriteAllLines((Join-Path $env:DCX_QR_DIR 'qr_found.txt'), $lines, [Text.Encoding]::ASCII)
+::QR~        [IO.File]::WriteAllLines((Join-Path $env:DCX_QR_DIR 'qr_heard.txt'), $hl, [Text.Encoding]::ASCII)
+::QR~    }
+::QR~    'browse: ' + $sw.ElapsedMilliseconds + ' ms, ' + $direct + ' direct and ' + ($targets.Count - $direct) + ' swept address(es), ' + $heard.Count + ' answered, ' + $ptrs.Count + ' instance(s), ' + $lines.Count + ' address line(s)'
+::QR~    $lines
+::QR~    exit 0
+::QR~}
+::QR~
+::QR~# ---- ports mode: DCX_QR_PORTS=1 looks for adbd's Wireless debugging port on DCX_QR_HOST, the address the phone
+::QR~# just paired at, and writes qr_ports.txt (the port, or nothing). adbd takes a new port from the kernel each time
+::QR~# Wireless debugging is switched on (32768-60999, Linux's default range); pairing never tells the PC, and the
+::QR~# phone's announcement of it may not reach this PC. The ports are tried by TCP connect, up to 4096 at once, each
+::QR~# given 1.5 s (a lost SYN or SYN-ACK is sent again within that); a port that accepts is sent adb's first message
+::QR~# (CNXN) and taken when it answers as adbd does (STLS, or CNXN or AUTH without TLS), which ends the look. Only an
+::QR~# address of a local network is looked at, and for 20 s at most. DCX_QR_SKIP = a port not to try (the pairing
+::QR~# port). For the test rig: DCX_QR_PFROM and DCX_QR_PTO narrow the range, DCX_QR_PTEST=1 allows loopback.
+::QR~function AdbAnswers([Net.IPAddress]$ip, [int]$p) {
+::QR~    # adb's CNXN: command, version 0x01000001, max payload 1 MiB, payload length 7, payload sum, magic, host::
+::QR~    $cnxn = [byte[]]@(0x43, 0x4E, 0x58, 0x4E, 1, 0, 0, 1, 0, 0, 0x10, 0, 7, 0, 0, 0, 0x32, 2, 0, 0, 0xBC, 0xB1, 0xA7, 0xB1, 0x68, 0x6F, 0x73, 0x74, 0x3A, 0x3A, 0)
+::QR~    $c = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork)
+::QR~    try {
+::QR~        if (-not $c.ConnectAsync($ip, $p).Wait(1000)) { return $false }
+::QR~        $st = $c.GetStream(); $st.ReadTimeout = 1000; $st.WriteTimeout = 1000
+::QR~        $st.Write($cnxn, 0, $cnxn.Length)
+::QR~        $h = New-Object byte[] 4; $n = 0
+::QR~        while ($n -lt 4) { $r = $st.Read($h, $n, 4 - $n); if ($r -le 0) { break }; $n += $r }
+::QR~        $w = [Text.Encoding]::ASCII.GetString($h, 0, $n)
+::QR~        return ($w -ceq 'STLS' -or $w -ceq 'CNXN' -or $w -ceq 'AUTH')
+::QR~    } catch { return $false } finally { $c.Close() }
+::QR~}
+::QR~if ($env:DCX_QR_PORTS -eq '1') {
+::QR~    $ip = $null
+::QR~    $hostTxt = [string]$env:DCX_QR_HOST
+::QR~    if ($hostTxt -notmatch '^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$' -or -not [Net.IPAddress]::TryParse($hostTxt, [ref]$ip)) { 'ports: no usable address'; exit 1 }
+::QR~    # private (10/8, 172.16/12, 192.168/16), shared (100.64/10) or link-local (169.254/16)
+::QR~    $b = $ip.GetAddressBytes()
+::QR~    $local = ($b[0] -eq 10) -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168) -or
+::QR~             ($b[0] -eq 100 -and $b[1] -ge 64 -and $b[1] -le 127) -or ($b[0] -eq 169 -and $b[1] -eq 254) -or ($b[0] -eq 127 -and $env:DCX_QR_PTEST -eq '1')
+::QR~    if (-not $local) { 'ports: ' + $hostTxt + ' is not on a local network, not looked at'; exit 1 }
+::QR~    $from = 32768; $to = 60999; $skip = -1
+::QR~    if ($env:DCX_QR_PFROM -match '^\d{1,5}$') { $from = [Math]::Max(1, [int]$env:DCX_QR_PFROM) }
+::QR~    if ($env:DCX_QR_PTO -match '^\d{1,5}$') { $to = [Math]::Min(65535, [int]$env:DCX_QR_PTO) }
+::QR~    if ($env:DCX_QR_SKIP -match '^\d{1,5}$') { $skip = [int]$env:DCX_QR_SKIP }
+::QR~    $sw = [Diagnostics.Stopwatch]::StartNew()
+::QR~    $q = New-Object 'System.Collections.Generic.Queue[object]'
+::QR~    $tried = 0; $open = 0; $probes = 0; $found = $null; $p = $from
+::QR~    while ($true) {
+::QR~        # start more tries while fewer than 4096 are out and less than 18 s have passed
+::QR~        $n = 0
+::QR~        while ($n -lt 256 -and $p -le $to -and $q.Count -lt 4096 -and $sw.ElapsedMilliseconds -lt 18000) {
+::QR~            if ($p -ne $skip) {
+::QR~                $c = $null
+::QR~                try { $c = [Net.Sockets.TcpClient]::new([Net.Sockets.AddressFamily]::InterNetwork); $q.Enqueue(@($c, $c.ConnectAsync($ip, $p), $p, $sw.ElapsedMilliseconds)); $tried++ }
+::QR~                catch { if ($c) { $c.Close() } }
+::QR~            }
+::QR~            $p++; $n++
+::QR~        }
+::QR~        # end the tries that have had their 1.5 s, oldest first; a connected one is asked at once
+::QR~        $r = 0
+::QR~        while ($q.Count -gt 0 -and ($sw.ElapsedMilliseconds - $q.Peek()[3]) -ge 1500) {
+::QR~            $x = $q.Dequeue(); $r++
+::QR~            $ok = $x[1].Status -eq 'RanToCompletion'
+::QR~            $x[0].Close()
+::QR~            if ($ok) { $open++; if ($probes -lt 10 -and $sw.ElapsedMilliseconds -lt 20000) { $probes++; if (AdbAnswers $ip $x[2]) { $found = $x[2]; break } } }
+::QR~        }
+::QR~        if ($null -ne $found -or $sw.ElapsedMilliseconds -ge 20000) { break }
+::QR~        if ($q.Count -eq 0 -and ($p -gt $to -or $sw.ElapsedMilliseconds -ge 18000)) { break }
+::QR~        if ($n -eq 0 -and $r -eq 0) { Start-Sleep -Milliseconds 25 }
+::QR~    }
+::QR~    while ($q.Count -gt 0) { $q.Dequeue()[0].Close() }
+::QR~    if ($env:DCX_QR_DIR) { [IO.File]::WriteAllLines((Join-Path $env:DCX_QR_DIR 'qr_ports.txt'), [string[]]@($found | Where-Object { $null -ne $_ } | ForEach-Object { [string]$_ }), [Text.Encoding]::ASCII) }
+::QR~    'ports: ' + $sw.ElapsedMilliseconds + ' ms, ' + $tried + ' of ' + ($to - $from + 1) + ' tried, ' + $open + ' open, adb at ' + $(if ($null -eq $found) { 'none' } else { $found })
+::QR~    exit 0
+::QR~}
+::QR~
+::QR~# ---- network notes: qr_env.txt, one note per line, its fields joined by ~ and kept to plain characters (any other
+::QR~# becomes ?). vm~<kind>: this Windows runs in a virtual machine (its SMBIOS names; never HypervisorPresent, which a
+::QR~# PC with Hyper-V or VBS has too). vpn~<label>~<description>: an adapter that looks like a VPN (up, IPv4, a Wintun or
+::QR~# PPP type or a VPN driver's name; hypervisor host adapters left out). lan~<network>~<label>: Windows sends traffic
+::QR~# for a home network into a VPN or onto another network, as AmneziaWG's route capture does - found by a UDP connect
+::QR~# to the network's gateway, which picks the route and sends nothing. A VPN kill switch blocks without changing
+::QR~# routes, so only the screens' wording can mention it. With a host (env mode, the IP typed with I): bad~<text> when
+::QR~# it is no plain IPv4 address; net~<ip>~none when this PC has no network, net~<ip>~off~<networks> when none of them
+::QR~# holds it (not in a VM, whose NAT puts it elsewhere anyway, and not when it answers ping); route~<ip>~<label> when
+::QR~# Windows sends it into a VPN or onto another network; ping~<ip>~ok|timeout|unreach|blocked|other~<status>. The code
+::QR~# screen's run writes the notes too; DCX_QR_ENVTEST names a file the test rig has copied instead.
+::QR~function Plain([string]$s) { if (-not $s) { return '' }; return ($s -replace '[^A-Za-z0-9 ._()/:+,#-]', '?').Trim() }
+::QR~function Label($nic) {
+::QR~    # an adapter's name for the screen, 20 characters at most. A name in another script (Russian Windows names
+::QR~    # Wi-Fi in Cyrillic) comes out as question marks, so the driver's English description stands in; a Windows VPN
+::QR~    # or PPPoE connection carries its own name there too, so then a plain word does
+::QR~    $a = Plain $nic.Name
+::QR~    if (-not $a -or $a.Contains('?')) { $a = Plain $nic.Description }
+::QR~    if (-not $a -or $a.Contains('?')) { if ([int]$nic.NetworkInterfaceType -eq 23) { $a = 'PPP connection' } else { $a = 'network adapter' } }
+::QR~    if ($a.Length -gt 20) { $a = $a.Substring(0, 20) }
+::QR~    return $a
+::QR~}
+::QR~function VmKind([string]$maker, [string]$product) {
+::QR~    if ($maker -eq 'Microsoft Corporation' -and $product -eq 'Virtual Machine') { return 'Hyper-V' }
+::QR~    if ($maker -eq 'innotek GmbH' -or $product -eq 'VirtualBox') { return 'VirtualBox' }
+::QR~    if ($maker -like 'VMware*') { return 'VMware' }
+::QR~    if ($maker -eq 'QEMU' -or $product -eq 'KVM' -or $product -eq 'Bochs' -or $product -eq 'BHYVE' -or $product -like 'Standard PC (*') { return 'QEMU/KVM' }
+::QR~    if ($maker -eq 'Xen') { return 'Xen' }
+::QR~    if ($maker -like 'Parallels*') { return 'Parallels' }
+::QR~    return ''
+::QR~}
+::QR~function IsVpn([string]$name, [string]$desc, [int]$type) {
+::QR~    if ($desc -match '(?i)hyper-v virtual ethernet|virtualbox host-only|vmware virtual ethernet|bluetooth|wi-fi direct|remote ndis|loopback|kernel debug|teredo|6to4|ip-https|isatap') { return $false }
+::QR~    if ($type -eq 23 -or $type -eq 53) { return $true }
+::QR~    return (($desc + ' ' + $name) -match '(?i)vpn|tunnel|tap-|tap adapter|wintun|wireguard|openvpn|data channel offload|amnezia|nordlynx|warp|tailscale|zerotier|anyconnect|pangp|globalprotect|fortinet|wan miniport|tun2')
+::QR~}
+::QR~function NetOf([Net.IPAddress]$a, [int]$len) {
+::QR~    $b = $a.GetAddressBytes(); $v = ([uint32]$b[0] -shl 24) -bor ([uint32]$b[1] -shl 16) -bor ([uint32]$b[2] -shl 8) -bor [uint32]$b[3]
+::QR~    $m = [uint32]0; if ($len -gt 0) { $m = [uint32]([uint64]4294967295 -shl (32 - $len) -band 4294967295) }
+::QR~    return ($v -band $m)
+::QR~}
+::QR~function NetText([Net.IPAddress]$a, [int]$len) {
+::QR~    $v = NetOf $a $len
+::QR~    return ('{0}.{1}.{2}.{3}/{4}' -f (($v -shr 24) -band 255), (($v -shr 16) -band 255), (($v -shr 8) -band 255), ($v -band 255), $len)
+::QR~}
+::QR~function Elsewhere($via, $n) {
+::QR~    # traffic for network entry $n leaves from entry $via: into a VPN, or onto another network. A second adapter on
+::QR~    # the same home network (Ethernet beside Wi-Fi) is neither, and gets no note
+::QR~    if (-not $via -or $via[0].Equals($n[0])) { return $false }
+::QR~    return ($via[3] -or ((NetOf $via[0] $n[1]) -ne (NetOf $n[0] $n[1])))
+::QR~}
+::QR~function Via([Net.IPAddress]$ip, $nets) {
+::QR~    # the own network entry Windows would send to $ip from: a UDP connect picks the route and sends nothing
+::QR~    $u = New-Object Net.Sockets.UdpClient
+::QR~    try { $u.Connect($ip, 5353); $la = $u.Client.LocalEndPoint.Address } catch { return $null } finally { $u.Close() }
+::QR~    foreach ($n in $nets) { if ($n[0].Equals($la)) { return $n } }
+::QR~    return $null
+::QR~}
+::QR~function NetEnv([string]$hostTxt) {
+::QR~    $out = Join-Path $env:DCX_QR_DIR 'qr_env.txt'
+::QR~    if ($env:DCX_QR_ENVTEST) { [IO.File]::Copy($env:DCX_QR_ENVTEST, $out, $true); return }
+::QR~    $lines = New-Object System.Collections.Generic.List[string]
+::QR~    $vm = ''
+::QR~    try {
+::QR~        $k = 'HKEY_LOCAL_MACHINE\HARDWARE\DESCRIPTION\System\BIOS'
+::QR~        $vm = VmKind ([string][Microsoft.Win32.Registry]::GetValue($k, 'SystemManufacturer', '')) ([string][Microsoft.Win32.Registry]::GetValue($k, 'SystemProductName', ''))
+::QR~        if ($vm) { $lines.Add('vm~' + $vm) }
+::QR~    } catch { }
+::QR~    # own IPv4 networks: address, prefix length, adapter, looks like a VPN, its IP properties
+::QR~    $nets = New-Object System.Collections.Generic.List[object]
+::QR~    $nv = 0
+::QR~    foreach ($nic in [Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+::QR~        if ($nic.OperationalStatus -ne 'Up' -or $nic.NetworkInterfaceType -eq 'Loopback') { continue }
+::QR~        $vpn = IsVpn $nic.Name $nic.Description ([int]$nic.NetworkInterfaceType)
+::QR~        $p = $nic.GetIPProperties(); $has = $false
+::QR~        foreach ($ua in $p.UnicastAddresses) { if ($ua.Address.AddressFamily -eq 'InterNetwork') { $has = $true; $nets.Add(@($ua.Address, $ua.PrefixLength, $nic, $vpn, $p)) } }
+::QR~        if ($vpn -and $has -and $nv -lt 3) { $nv++; $lines.Add('vpn~' + (Label $nic) + '~' + (Plain $nic.Description)) }
+::QR~    }
+::QR~    foreach ($n in $nets) {
+::QR~        if ($n[3] -or $n[1] -lt 16 -or $n[1] -gt 30) { continue }
+::QR~        $b = $n[0].GetAddressBytes()
+::QR~        if (-not (($b[0] -eq 10) -or ($b[0] -eq 172 -and $b[1] -ge 16 -and $b[1] -le 31) -or ($b[0] -eq 192 -and $b[1] -eq 168))) { continue }
+::QR~        foreach ($gw in $n[4].GatewayAddresses) {
+::QR~            $g = $gw.Address
+::QR~            if ($g.AddressFamily -ne 'InterNetwork' -or (NetOf $g $n[1]) -ne (NetOf $n[0] $n[1])) { continue }
+::QR~            $via = Via $g $nets
+::QR~            if (Elsewhere $via $n) { $lines.Add('lan~' + (NetText $n[0] $n[1]) + '~' + (Label $via[2])) }
+::QR~            break
+::QR~        }
+::QR~    }
+::QR~    if ($hostTxt) {
+::QR~        $ip = $null
+::QR~        # plain dotted decimal only: .NET reads a leading zero as octal (192.168.001.023 is .19)
+::QR~        if ($hostTxt -notmatch '^(0|[1-9]\d{0,2})(\.(0|[1-9]\d{0,2})){3}$' -or -not [Net.IPAddress]::TryParse($hostTxt, [ref]$ip)) {
+::QR~            $lines.Add('bad~' + (Plain $hostTxt))
+::QR~        } else {
+::QR~            # ok; timeout (a phone or network may drop ping); unreach (no device answered on that network); blocked
+::QR~            # (Windows itself could not send: General failure, or no network at all); other (an answer from elsewhere)
+::QR~            $st = 'error'
+::QR~            try {
+::QR~                $pg = New-Object Net.NetworkInformation.Ping
+::QR~                foreach ($i in 1..2) { $r = $pg.Send($ip, 1000); $st = [string]$r.Status; if ($st -eq 'Success') { break } }
+::QR~            } catch { $st = 'error' }
+::QR~            if ($st -eq '11050') { $st = 'GeneralFailure' }
+::QR~            $kind = 'other'
+::QR~            if ($st -eq 'Success') { $kind = 'ok' } elseif ($st -eq 'TimedOut') { $kind = 'timeout' } elseif ($st -like 'Destination*Unreachable') { $kind = 'unreach' } elseif ($st -eq 'GeneralFailure' -or $st -eq 'error') { $kind = 'blocked' }
+::QR~            $st = Plain $st; if ($st.Length -gt 16) { $st = $st.Substring(0, 16) }
+::QR~            $mine = @($nets | Where-Object { -not $_[3] })
+::QR~            $own = @($mine | Where-Object { (NetOf $ip $_[1]) -eq (NetOf $_[0] $_[1]) })
+::QR~            if ($mine.Count -eq 0) { $lines.Add('net~' + $hostTxt + '~none') }
+::QR~            elseif ($own.Count -eq 0) {
+::QR~                if (-not $vm -and $kind -ne 'ok') {
+::QR~                    # the networks with a gateway first: those are the ones that reach a router
+::QR~                    $gwn = @($mine | Where-Object { @($_[4].GatewayAddresses | Where-Object { $_.Address.AddressFamily -eq 'InterNetwork' }).Count -gt 0 })
+::QR~                    if ($gwn.Count -eq 0) { $gwn = $mine }
+::QR~                    $lines.Add('net~' + $hostTxt + '~off~' + ((@($gwn | Select-Object -First 2 | ForEach-Object { NetText $_[0] $_[1] })) -join ' '))
+::QR~                }
+::QR~            } else {
+::QR~                $via = Via $ip $nets
+::QR~                if ($via -and @($own | Where-Object { $_[0].Equals($via[0]) }).Count -eq 0) { $lines.Add('route~' + $hostTxt + '~' + (Label $via[2])) }
+::QR~            }
+::QR~            $lines.Add('ping~' + $hostTxt + '~' + $kind + '~' + $st)
+::QR~        }
+::QR~    }
+::QR~    [IO.File]::WriteAllLines($out, [string[]]$lines, [Text.Encoding]::ASCII)
+::QR~}
+::QR~if ($env:DCX_QR_ENV -eq '1') {
+::QR~    if (-not $env:DCX_QR_DIR) { 'env: DCX_QR_DIR is not set'; exit 1 }
+::QR~    NetEnv ([string]$env:DCX_QR_HOST)
+::QR~    'env: ' + (Get-Content -LiteralPath (Join-Path $env:DCX_QR_DIR 'qr_env.txt') | Measure-Object).Count + ' note(s)'
+::QR~    exit 0
+::QR~}
+::QR~# the code screen's run writes the notes too, one PowerShell start for both; a failure there never stops the code
+::QR~if ($env:DCX_QR_DIR) { try { NetEnv ([string]$env:DCX_QR_HOST) } catch { } }
+::QR~$src = @'
+::QR~using System;
+::QR~using System.Collections.Generic;
+::QR~public static class QrLite {
+::QR~    // total codewords per version 1-5; EC codewords per block and block count for levels L and M
+::QR~    static readonly int[] Total = { 0, 26, 44, 70, 100, 134 };
+::QR~    static readonly int[] EcL = { 0, 7, 10, 15, 20, 26 };
+::QR~    static readonly int[] BlkL = { 0, 1, 1, 1, 1, 1 };
+::QR~    static readonly int[] EcM = { 0, 10, 16, 26, 18, 24 };
+::QR~    static readonly int[] BlkM = { 0, 1, 1, 1, 2, 2 };
+::QR~    static readonly int[] Align = { 0, 0, 18, 22, 26, 30 };
+::QR~    public static int Version, Mask, Size;
+::QR~    public static bool[,] Modules;       // [row, col], true = dark
+::QR~    static bool[,] func;                 // function-pattern cells (not masked, no data)
+::QR~
+::QR~    // returns 0 when done, 1 when the text does not fit version 5
+::QR~    public static int Encode(byte[] data, char level, int forceMask) {
+::QR~        int ver = 0;
+::QR~        for (int v = 1; v <= 5; v++) {
+::QR~            int room = Total[v] - EcPer(v, level) * Blocks(v, level);
+::QR~            if (4 + 8 + data.Length * 8 <= room * 8) { ver = v; break; }
+::QR~        }
+::QR~        if (ver == 0) return 1;
+::QR~        Version = ver; Size = 17 + 4 * ver;
+::QR~        int ecPer = EcPer(ver, level), blocks = Blocks(ver, level), dataCw = Total[ver] - ecPer * blocks;
+::QR~        // bit stream: mode 0100, count (8 bits), data, terminator, pad bytes
+::QR~        List<bool> bits = new List<bool>();
+::QR~        AppendBits(bits, 4, 4); AppendBits(bits, data.Length, 8);
+::QR~        foreach (byte b in data) AppendBits(bits, b, 8);
+::QR~        int cap = dataCw * 8;
+::QR~        AppendBits(bits, 0, Math.Min(4, cap - bits.Count));
+::QR~        while (bits.Count % 8 != 0) bits.Add(false);
+::QR~        for (int pad = 0xEC; bits.Count < cap; pad ^= 0xEC ^ 0x11) AppendBits(bits, pad, 8);
+::QR~        byte[] dcw = new byte[dataCw];
+::QR~        for (int i = 0; i < bits.Count; i++) if (bits[i]) dcw[i >> 3] |= (byte)(0x80 >> (i & 7));
+::QR~        // RS blocks: the first (blocks - total%blocks) are one codeword shorter; interleave
+::QR~        int shortBlocks = blocks - Total[ver] % blocks, shortLen = Total[ver] / blocks - ecPer;
+::QR~        List<byte[]> blk = new List<byte[]>(); int k = 0;
+::QR~        for (int i = 0; i < blocks; i++) {
+::QR~            int len = shortLen + (i < shortBlocks ? 0 : 1);
+::QR~            byte[] d = new byte[len]; Array.Copy(dcw, k, d, 0, len); k += len;
+::QR~            byte[] e = RsEncode(d, ecPer);
+::QR~            byte[] both = new byte[len + ecPer]; d.CopyTo(both, 0); e.CopyTo(both, len); blk.Add(both);
+::QR~        }
+::QR~        List<byte> all = new List<byte>();
+::QR~        for (int i = 0; i < shortLen + ecPer + 1; i++)
+::QR~            for (int j = 0; j < blocks; j++) {
+::QR~                if (i == shortLen && j < shortBlocks) continue;   // the short blocks have no codeword here
+::QR~                int idx = i >= shortLen ? i - (j < shortBlocks ? 1 : 0) : i;
+::QR~                if (i < shortLen) all.Add(blk[j][i]);
+::QR~                else all.Add(blk[j][idx]);
+::QR~            }
+::QR~        // modules
+::QR~        Modules = new bool[Size, Size]; func = new bool[Size, Size];
+::QR~        DrawFunctionPatterns();
+::QR~        PlaceData(all.ToArray());
+::QR~        int best = forceMask; long bestPen = long.MaxValue;
+::QR~        if (forceMask < 0) {
+::QR~            for (int m = 0; m < 8; m++) { ApplyMask(m); DrawFormat(level, m); long p = Penalty(); if (p < bestPen) { bestPen = p; best = m; } ApplyMask(m); }
+::QR~        }
+::QR~        Mask = best; ApplyMask(best); DrawFormat(level, best);
+::QR~        return 0;
+::QR~    }
+::QR~    static int EcPer(int v, char l) { return l == 'M' ? EcM[v] : EcL[v]; }
+::QR~    static int Blocks(int v, char l) { return l == 'M' ? BlkM[v] : BlkL[v]; }
+::QR~    static void AppendBits(List<bool> bits, int val, int len) { for (int i = len - 1; i >= 0; i--) bits.Add(((val >> i) & 1) != 0); }
+::QR~
+::QR~    // GF(256) with 0x11D
+::QR~    static int GfMul(int x, int y) { int z = 0; for (int i = 7; i >= 0; i--) { z = (z << 1) ^ ((z >> 7) * 0x11D); z ^= ((y >> i) & 1) * x; } return z; }
+::QR~    static byte[] RsEncode(byte[] data, int degree) {
+::QR~        byte[] gen = new byte[degree]; gen[degree - 1] = 1; int root = 1;
+::QR~        for (int i = 0; i < degree; i++) {
+::QR~            for (int j = 0; j < degree; j++) { gen[j] = (byte)GfMul(gen[j], root); if (j + 1 < degree) gen[j] ^= gen[j + 1]; }
+::QR~            root = GfMul(root, 2);
+::QR~        }
+::QR~        byte[] res = new byte[degree];
+::QR~        foreach (byte b in data) {
+::QR~            int factor = b ^ res[0];
+::QR~            Array.Copy(res, 1, res, 0, degree - 1); res[degree - 1] = 0;
+::QR~            for (int j = 0; j < degree; j++) res[j] ^= (byte)GfMul(gen[j], factor);
+::QR~        }
+::QR~        return res;
+::QR~    }
+::QR~    static void Set(int r, int c, bool dark) { Modules[r, c] = dark; func[r, c] = true; }
+::QR~    static void DrawFunctionPatterns() {
+::QR~        for (int i = 0; i < Size; i++) { Set(6, i, i % 2 == 0); Set(i, 6, i % 2 == 0); }
+::QR~        Finder(3, 3); Finder(3, Size - 4); Finder(Size - 4, 3);
+::QR~        if (Version >= 2) { int a = Align[Version]; for (int dr = -2; dr <= 2; dr++) for (int dc = -2; dc <= 2; dc++) Set(a + dr, a + dc, Math.Max(Math.Abs(dr), Math.Abs(dc)) != 1); }
+::QR~        DrawFormat('L', 0);   // reserve the format cells
+::QR~        Set(Size - 8, 8, true);   // dark module
+::QR~    }
+::QR~    static void Finder(int r, int c) {
+::QR~        for (int dr = -4; dr <= 4; dr++) for (int dc = -4; dc <= 4; dc++) {
+::QR~            int rr = r + dr, cc = c + dc; if (rr < 0 || rr >= Size || cc < 0 || cc >= Size) continue;
+::QR~            int d = Math.Max(Math.Abs(dr), Math.Abs(dc)); Set(rr, cc, d != 2 && d != 4);
+::QR~        }
+::QR~    }
+::QR~    static void DrawFormat(char level, int mask) {
+::QR~        int data = ((level == 'M' ? 0 : 1) << 3) | mask;   // L=01, M=00
+::QR~        int rem = data; for (int i = 0; i < 10; i++) rem = (rem << 1) ^ ((rem >> 9) * 0x537);
+::QR~        int bits = ((data << 10) | rem) ^ 0x5412;
+::QR~        for (int i = 0; i <= 5; i++) Set(i, 8, Bit(bits, i));
+::QR~        Set(7, 8, Bit(bits, 6)); Set(8, 8, Bit(bits, 7)); Set(8, 7, Bit(bits, 8));
+::QR~        for (int i = 9; i < 15; i++) Set(8, 14 - i, Bit(bits, i));
+::QR~        for (int i = 0; i < 8; i++) Set(8, Size - 1 - i, Bit(bits, i));
+::QR~        for (int i = 8; i < 15; i++) Set(Size - 15 + i, 8, Bit(bits, i));
+::QR~        Set(Size - 8, 8, true);
+::QR~    }
+::QR~    static bool Bit(int x, int i) { return ((x >> i) & 1) != 0; }
+::QR~    static void PlaceData(byte[] cw) {
+::QR~        int i = 0, total = cw.Length * 8;
+::QR~        for (int right = Size - 1; right >= 1; right -= 2) {
+::QR~            if (right == 6) right = 5;
+::QR~            for (int vert = 0; vert < Size; vert++) {
+::QR~                for (int j = 0; j < 2; j++) {
+::QR~                    int c = right - j; bool up = ((right + 1) & 2) == 0; int r = up ? Size - 1 - vert : vert;
+::QR~                    if (!func[r, c] && i < total) { Modules[r, c] = ((cw[i >> 3] >> (7 - (i & 7))) & 1) != 0; i++; }
+::QR~                }
+::QR~            }
+::QR~        }
+::QR~    }
+::QR~    static void ApplyMask(int m) {
+::QR~        for (int r = 0; r < Size; r++) for (int c = 0; c < Size; c++) {
+::QR~            if (func[r, c]) continue; bool inv;
+::QR~            switch (m) {
+::QR~                case 0: inv = (r + c) % 2 == 0; break; case 1: inv = r % 2 == 0; break; case 2: inv = c % 3 == 0; break; case 3: inv = (r + c) % 3 == 0; break;
+::QR~                case 4: inv = (r / 2 + c / 3) % 2 == 0; break; case 5: inv = (r * c) % 2 + (r * c) % 3 == 0; break;
+::QR~                case 6: inv = ((r * c) % 2 + (r * c) % 3) % 2 == 0; break; default: inv = ((r + c) % 2 + (r * c) % 3) % 2 == 0; break;
+::QR~            }
+::QR~            Modules[r, c] ^= inv;
+::QR~        }
+::QR~    }
+::QR~    static long Penalty() {
+::QR~        long p = 0; int[] run = new int[7];
+::QR~        for (int r = 0; r < Size; r++) { bool col = false; int n = 0; Array.Clear(run, 0, 7);
+::QR~            for (int c = 0; c < Size; c++) { if (Modules[r, c] == col) { n++; if (n == 5) p += 3; else if (n > 5) p++; } else { FinderRun(run, n, ref p); col = Modules[r, c]; n = 1; } }
+::QR~            p += FinderEnd(run, col, n); }
+::QR~        for (int c = 0; c < Size; c++) { bool col = false; int n = 0; Array.Clear(run, 0, 7);
+::QR~            for (int r = 0; r < Size; r++) { if (Modules[r, c] == col) { n++; if (n == 5) p += 3; else if (n > 5) p++; } else { FinderRun(run, n, ref p); col = Modules[r, c]; n = 1; } }
+::QR~            p += FinderEnd(run, col, n); }
+::QR~        for (int r = 0; r < Size - 1; r++) for (int c = 0; c < Size - 1; c++) { bool x = Modules[r, c]; if (x == Modules[r, c + 1] && x == Modules[r + 1, c] && x == Modules[r + 1, c + 1]) p += 3; }
+::QR~        int dark = 0; foreach (bool b in Modules) if (b) dark++;
+::QR~        int total = Size * Size; int kk = (Math.Abs(dark * 20 - total * 10) + total - 1) / total - 1; p += kk * 10;
+::QR~        return p;
+::QR~    }
+::QR~    // the 1:1:3:1:1 finder-like pattern with 4 light modules on a side (Nayuki's run-history method)
+::QR~    static void FinderRun(int[] run, int len, ref long p) { if (run[0] == 0) len += Size; Array.Copy(run, 0, run, 1, 6); run[0] = len; p += FinderLike(run) * 40; }
+::QR~    static long FinderEnd(int[] run, bool col, int len) { long p = 0; if (col) { FinderRun(run, len, ref p); len = 0; } len += Size; FinderRun(run, len, ref p); return p; }
+::QR~    static int FinderLike(int[] h) { int n = h[1]; bool core = n > 0 && h[2] == n && h[3] == n * 3 && h[4] == n && h[5] == n; return (core && h[0] >= n * 4 && h[6] >= n ? 1 : 0) + (core && h[6] >= n * 4 && h[0] >= n ? 1 : 0); }
+::QR~}
+::QR~'@
+::QR~# csc cannot compile from a temp path outside the ANSI code page (a Cyrillic user name on an English
+::QR~# PC), and .NET expands an 8.3 TEMP to that path: compile in a fresh folder under Windows' own Temp
+::QR~# then. Not in that Temp itself: a user who is not an administrator may not list it, and csc fails.
+::QR~$nt = $null
+::QR~$tp = [IO.Path]::GetTempPath(); if ([Text.Encoding]::Default.GetString([Text.Encoding]::Default.GetBytes($tp)) -ne $tp) { $nt = Join-Path $env:SystemRoot ('Temp\dcx_qr_' + [guid]::NewGuid().ToString('N')); [void][IO.Directory]::CreateDirectory($nt); $env:TMP = $nt; $env:TEMP = $nt }
+::QR~try { Add-Type -TypeDefinition $src -Language CSharp } finally { if ($nt) { $env:TMP = $env:SystemRoot + '\Temp'; $env:TEMP = $env:TMP; try { [IO.Directory]::Delete($nt, $true) } catch { } } }
+::QR~$dir = $env:DCX_QR_DIR; if (-not $dir) { throw 'DCX_QR_DIR is not set' }
+::QR~$chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789'
+::QR~$name = $env:DCX_QR_NAME; if (-not $name) { $name = 'DCX-' + (-join (1..6 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] })) }
+::QR~$pass = $env:DCX_QR_PASS; if (-not $pass) { $pass = -join (1..12 | ForEach-Object { $chars[(Get-Random -Maximum $chars.Length)] }) }
+::QR~$payload = $env:DCX_QR_TEXT; if (-not $payload) { $payload = 'WIFI:T:ADB;S:' + $name + ';P:' + $pass + ';;' }
+::QR~$level = 'L'; if ($env:DCX_QR_LEVEL -eq 'M') { $level = 'M' }
+::QR~$force = -1; if ($env:DCX_QR_MASK -match '^[0-7]$') { $force = [int]$env:DCX_QR_MASK }
+::QR~$rc = [QrLite]::Encode([Text.Encoding]::UTF8.GetBytes($payload), [char]$level, $force)
+::QR~if ($rc -ne 0) { throw ('the text does not fit a version 5 code: ' + $payload.Length + ' bytes') }
+::QR~$n = [QrLite]::Size; $m = [QrLite]::Modules; $q = 4
+::QR~# UTF-16 with a BOM: cmd's type converts such a file itself. A UTF-8 file reaches the console as raw bytes
+::QR~# in chunks, and a chunk that ends inside a 3-byte block character is drawn as ? (measured on build 26100).
+::QR~$wide = [Text.Encoding]::Unicode
+::QR~# light modules are drawn, dark ones are the console's black, so the code keeps its normal polarity
+::QR~$light = { param($r, $c) if ($r -lt 0 -or $r -ge $n -or $c -lt 0 -or $c -ge $n) { $true } else { -not $m[$r, $c] } }
+::QR~$half = New-Object System.Collections.Generic.List[string]
+::QR~for ($r = -$q; $r -lt $n + $q; $r += 2) {
+::QR~    $sb = New-Object System.Text.StringBuilder
+::QR~    for ($c = -$q; $c -lt $n + $q; $c++) {
+::QR~        $t = & $light $r $c; $b = & $light ($r + 1) $c
+::QR~        [void]$sb.Append($(if ($t -and $b) { [char]0x2588 } elseif ($t) { [char]0x2580 } elseif ($b) { [char]0x2584 } else { ' ' }))
+::QR~    }
+::QR~    $half.Add($sb.ToString())
+::QR~}
+::QR~$big = New-Object System.Collections.Generic.List[string]
+::QR~for ($r = -$q; $r -lt $n + $q; $r++) {
+::QR~    $sb = New-Object System.Text.StringBuilder
+::QR~    for ($c = -$q; $c -lt $n + $q; $c++) { [void]$sb.Append($(if (& $light $r $c) { [string][char]0x2588 + [char]0x2588 } else { '  ' })) }
+::QR~    $big.Add($sb.ToString())
+::QR~}
+::QR~[IO.File]::WriteAllLines((Join-Path $dir 'qr_half.txt'), $half, $wide)
+::QR~[IO.File]::WriteAllLines((Join-Path $dir 'qr_big.txt'), $big, $wide)
+::QR~[IO.File]::WriteAllLines((Join-Path $dir 'qr_meta.txt'), @($name, $pass, $payload, [string][QrLite]::Version, [string][QrLite]::Mask), [Text.Encoding]::ASCII)
+::QR~if ($env:DCX_QR_DEBUG -eq '1') {
+::QR~    $rows = New-Object System.Collections.Generic.List[string]
+::QR~    for ($r = 0; $r -lt $n; $r++) { $sb = New-Object System.Text.StringBuilder; for ($c = 0; $c -lt $n; $c++) { [void]$sb.Append($(if ($m[$r, $c]) { '1' } else { '0' })) }; $rows.Add($sb.ToString()) }
+::QR~    [IO.File]::WriteAllLines((Join-Path $dir 'qr_matrix.txt'), $rows, [Text.Encoding]::ASCII)
+::QR~}
 
