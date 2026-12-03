@@ -1,6 +1,6 @@
 # DCX-neo — Android Optimization Toolkit
 
-<img width="224" height="117" alt="image" src="https://github.com/user-attachments/assets/36b493c2-fd83-4c39-a224-6f3d3a6d60d3" />
+<img width="546" height="224" alt="dcx-neo-logo" src="https://github.com/user-attachments/assets/51e15dcb-165e-499a-951a-66c15dc1154e" />
 
 DCX-neo is a Windows batch (`.bat`) front-end for **ADB**. Instead of typing
 dozens of `adb shell` commands by hand, you pick options from a text menu and
@@ -61,11 +61,33 @@ On startup DCX-neo sets up ANSI colours, verifies ADB, and waits up to 10 s for
 an authorised device. If more than one is attached it asks which to target; if
 none appears you can jump straight to **[W] Wireless ADB setup** or **[R]etry**
 instead of exiting. It then prints your device model and Android API level, e.g.
-`Device: Pixel 7   API level: 34`, and opens the main menu. The Main, Gaming,
+`Device: Pixel 7   API level: 34`, runs the leftover check below once per phone
+boot, and opens the main menu. The Main, Gaming,
 Battery and Optimize screens show a live header with **uptime** and **CPU load**.
-The model is shown exactly as the phone reports it, `!`, `%` and a leading `;`
-included. If the phone answers with an API level that is not a number, DCX-neo
-treats it as unknown (`0`), the same as no answer.
+The model is shown exactly as the phone reports it (`!`, `%` and a leading `;`
+included); an API level that is not a number counts as unknown (`0`).
+
+**Leftover check.** Once per phone boot, right after the device line, DCX-neo runs the read of **Shell & Tools → 7 Fix a broken feature** and lists up to three of its findings, most serious first: Play services, its framework or the Play Store disabled, a pinned thermal status, silenced logs, custom battery saver or background limits, *Don't keep activities*, animations at 0, a resolution override of another shape than the panel (it boxes the picture in or cuts it off), install checks off (Android 10 and older), DeviceConfig sync frozen. A display-size (density) override and a resolution override of the panel's own shape are left to the fix list: Android's own *Display size* setting writes the one, a maker's resolution switch (Samsung's *Screen resolution*) or the presets of Gaming → 9 the other. With one finding, **F** opens its fix and **H** hides it for this phone. With two or three the lines are numbered: **F2** opens the fix for line 2, **H2** hides line 2 for this phone (by that finding's key, so another state of Card 1 still shows) and goes on to the main menu, and **F** alone opens the fix list. **Enter** goes on to the main menu. A fix opened here uses the read just made, and its **Back** leads to the main menu. Nothing is written to the phone. Hidden findings are kept in `%USERPROFILE%\dcx_profiles\health\hidden_<serial>.txt`; the fix list still shows them, and its **U** brings them back. The boot checked last is kept beside it as `<serial>.boot`, so each phone is checked once per boot, by whichever DCX-neo window connects to it first. A phone without a usable serial or boot id, one still starting up, or one that does not answer is not checked, and the next connect tries again. The check shows on this screen, not under the main menu, which has no line to spare in Windows Terminal's 30-row tab. Each connect asks the phone for its serial and boot id (two quick calls), and the first connect of a boot reads it once more (a few seconds). Set `DCX_NOHEALTH` to any value before starting DCX-neo to skip the check and those calls.
+
+While the splash screen, the main menu or one of the menus it opens waits for
+input, the DCX logo glitches sideways now and then: a slice of it slides a few
+columns and snaps back. Those menus are Gaming, Battery, Optimize Android, Auto,
+the CheckSetting report menu, Tweaks, Shell & Tools, Wireless ADB, App Mgr and
+Settings Tools. Questions and action screens stay still. One low-priority
+PowerShell per window draws it only in the screen cells around the logo, so the
+prompt, the cursor and what you type are never touched. It holds still after
+three minutes on one screen and ends five minutes after the last prompt. It
+stays off on a PC with one logical processor and in a remote desktop session.
+It starts while the window is on code page 437: a PowerShell started under UTF-8
+switches a classic console to a raster font that shows the box lines as `?`. So
+if you answer the very first prompt within about two seconds, DCX-neo waits
+until the animation is ready before the next screen.
+If DCX-neo ends any other way (Ctrl+C), a double-clicked window still closes
+within a few seconds. In a prompt you keep open, the logo stops once *Terminate
+batch job (Y/N)?* is answered, and the hidden PowerShell ends within five
+minutes; a later start removes the small `%TEMP%\dcx_anim_*` folder it leaves
+once that is dated before today. To turn it off - with a screen reader, for one - set
+`DCX_NOANIM` to any value before starting DCX-neo.
 
 > Earlier builds got as far as the device line and then **closed instead of
 > opening the menu** — see [Troubleshooting](#troubleshooting) if you're on an older copy.
@@ -87,11 +109,11 @@ Wherever DCX-neo asks for a package name, part of one works too (`chrome`): it l
 | 5 | **CheckSetting** | Full device diagnostic report. |
 | 6 | **Tweaks** | Status bar, quick-settings tiles, volume cap, font scale, night modes, DeviceConfig sync and more — the SystemUI-Tuner-style toggles. |
 | 7 | **Reboot** | Reboots the device — asks for confirmation first. |
-| 8 | **Exit** | Closes DCX-neo. The adb server is left running: it is shared with Android Studio, scrcpy and any other terminal, and killing it would drop their sessions and every Wi-Fi connection along with them. Exit also removes this window's scratch folder, `%TEMP%\dcx_<number>`. |
-| 9 | **Shell & Tools** | Interactive `adb shell`, a command library, logcat capture, bootloader info, sideloading an update, and a check for broken apps. |
+| 8 | **Exit** | Closes DCX-neo and removes this window's scratch folder, `%TEMP%\dcx_<number>`. The adb server is left running: Android Studio, scrcpy and other terminals share it, and killing it would drop their sessions and every Wi-Fi connection. |
+| 9 | **Shell & Tools** | Interactive `adb shell`, a command library, logcat capture, bootloader info, sideloading an update, a check for broken apps, and a fix list for features a tweak or a debloat broke. |
 | 10 | **Benchmark** | Quick CPU + storage micro-benchmark. The write is flushed to storage and the read bypasses the cache, so the storage numbers are storage, not RAM. |
 | 11 / 12 | **Backup / Restore** | Save / re-apply toggleable settings. |
-| 13 | **Wireless ADB** | Pair (Android 11+), connect by IP, enable via USB (`adb tcpip`) with auto-IP, disconnect. |
+| 13 | **Wireless ADB** | One screen for every phone on USB and on this Wi-Fi, paired and new ones told apart as it looks: a phone's number uses, connects or pairs it; **Q** pairs one by QR code. Also `adb tcpip` over the cable, disconnect, back to USB. |
 | 14 | **App Mgr** | Background restriction + debloat (remove/restore apps). |
 | 15 | **Settings Tools** | Explorer, snapshot & diff, profiles, watch a key — these work on *any* settings key, not just the curated ones. |
 
@@ -101,15 +123,15 @@ Wherever DCX-neo asks for a package name, part of one works too (`chrome`): it l
 
 | # | Option | What it does |
 |---|---|---|
-| 1 | **Toggle GMS** | Full disable/enable of Google Mobile Services (warns + confirms — disabling breaks push, Maps, sign-in, Pay…). Does **not** change Do Not Disturb / `zen_mode`. Also offers a **safe subset**: disable ads/telemetry-adjacent packages only (`adservices`, `as.oss`, mainline telemetry, federatedcompute, partnersetup, feedback, turbo) while keeping Play Services running. Reversible. |
-| 2 | **Thermal override (temporary)** | `cmd thermalservice override-status` (0–6). This does **not** relax throttling: it makes the framework *report* the status you pick and stop reporting the real one, so even `0 = NONE` is a lock rather than "throttling off". Option **7** clears the override and hands the reporting back to the device; a reboot clears it too. Validated input. |
-| 3 | **Toggle Package Verifier** | Play Protect package verification on/off. |
+| 1 | **Toggle GMS** | Full disable/enable of Google Mobile Services (warns + confirms — disabling breaks push, Maps, sign-in, Pay…). Does **not** change Do Not Disturb / `zen_mode`. Also offers a **safe subset**: disable ads/telemetry-adjacent packages only (`adservices`, mainline telemetry and adservices, federatedcompute, partnersetup, feedback) while keeping Play Services running. Device Health Services (`apps.turbo`, battery estimates) and Private Compute Services (`as.oss`, Live Caption and Now Playing updates) are no longer in it. Off leaves a package that was disabled already and keeps a record per phone in `dcx_profiles` of what it disabled; On re-enables only those (with no record, from an older DCX-neo, each subset package that is disabled). |
+| 2 | **Thermal override (temporary)** | `cmd thermalservice override-status` (0–6). This does **not** relax throttling: the framework *reports* the status you pick instead of the real one, so even `0 = NONE` is a lock, not "throttling off". Option **7** or a reboot clears the override and hands the reporting back to the device. Validated input. |
+| 3 | **Toggle Package Verifier** | Writes `package_verifier_enable` (the screen says what that does): Android 10 and older check it before an install; from Android 11 Android itself no longer reads it, and whether Play Protect does is closed source. For adb installs, the command library's `verifier_verify_adb_installs` rows are the switch Android reads. |
 | 4 | **Game Mode (FPS cap / render scale)** | One game gets its own FPS cap and render scale; the rest of the phone keeps its resolution and DPI. **Set**, **Show** and **Reset** per game (games only on Android 13+). Android 14+ uses `cmd game set` (custom Game Mode, kept across reboots), 13 a `game_overlay` entry plus Performance mode, 12 `cmd game downscale` (render scale only). Every write is read back. Replaces *Toggle Game-Overlay*. [Details](#game-mode). |
-| 5 | **Performance props (debug/OEM dump)** | Large dump of debug/OEM `setprop`s — volatile and mixed; not a guaranteed FPS mode. The lasting parts are more than they look: besides `low_power` off, **On** writes eight persistent keys, `activity_manager_constants`, two OEM CPU keys and five `device_config` flags, and **pins the thermal status at NONE** — only **Off** runs `thermalservice reset`. **On** records the nine persistent keys it writes in the session undo file before it changes anything, so On then Off then Undo puts back the values from before On, not On's own. **Off** records every key it deletes the same way, warns that Android 14+ without root can accept a `device_config` delete and keep the value, and reads its six `device_config` deletes back. **On** no longer writes a 5-minute Doze delay (`inactive_to`), which made Doze start sooner, not later, and it warns when the phone stopped answering. No longer switches off SQLite durability, and the two vsync-disabling props are gone as well — [neither trade is worth making](#what-actually-works-vs-placebo). |
+| 5 | **Performance props (debug/OEM dump)** | Large dump of debug/OEM `setprop`s — volatile and mixed; not a guaranteed FPS mode. Not all of it is volatile: besides `low_power` off, **On** writes eight persistent keys, `activity_manager_constants`, two OEM CPU keys and five `device_config` flags. It also **pins the thermal status at NONE** — only **Off** runs `thermalservice reset`. **On** first records the nine persistent keys it writes in the session undo file, so On then Off then Undo puts back the values from before On. **Off** records every key it deletes the same way, reads its six `device_config` deletes back, and warns that Android 14+ without root can accept a `device_config` delete and keep the value. **On** warns when the phone stopped answering. It no longer writes a 5-minute Doze delay (`inactive_to`), which made Doze start sooner, not later. SQLite durability is no longer switched off and the two vsync-disabling props are gone — [neither trade is worth making](#what-actually-works-vs-placebo). |
 | 6 | **TCP / DNS / network mode** | TCP receive-window hint, **Private DNS** (Cloudflare / Google / AdGuard / Quad9 / your own DoT hostname / back to automatic), preferred network mode (LTE/5G), full revert. ⚠️ see below. |
-| 7 | **GPU Renderer** | Switch the per-app HWUI renderer: `skiagl` (default) / `skiavk` (Skia Vulkan) / clear. Each write is read back. SurfaceFlinger's own `debug.renderengine.backend` is no longer set: SurfaceFlinger reads it once, when it starts, so without root it could not change before a reboot cleared it. **Clear** still empties both. |
+| 7 | **GPU Renderer** | Switch the per-app HWUI renderer: `skiagl` (default) / `skiavk` (Skia Vulkan) / clear. Each write is read back. SurfaceFlinger's own `debug.renderengine.backend` is no longer set: SurfaceFlinger reads it only when it starts, so without root it never took effect. **Clear** still empties both. |
 | 8 | **Force ANGLE for All Apps** | Route all GLES apps through ANGLE. ⚠️ see below. |
-| 9 | **Display Scaler** | Lower render resolution + matching DPI (`wm size` / `wm density`) for more GPU headroom and lower power. Safe presets are computed live from the panel's native resolution (85 / 75 / 67 / 50 %), plus custom and one-tap reset. A custom width, height or density under half or over double the panel's own is shown as a percentage of it and needs a second yes — a typo guard (4800 for 480) inside the absolute limits. A separate **UI size (DPI-only)** mode changes element size without touching the resolution — a stand-in for the **Smallest width** developer option that some OEMs (e.g. Huawei EMUI/HarmonyOS) disable. Its percentages are relative to the resolution you are actually on: if a resolution override is active (say the 50 % preset), the 100 % baseline is scaled to match it, so "100 % UI" means the same size on screen instead of doubling it. Reversible, no root, persists across reboot; **included in Backup/Restore** (override or `wm size`/`wm density` reset). |
+| 9 | **Display Scaler** | Lower render resolution + matching DPI (`wm size` / `wm density`) for more GPU headroom and lower power. Safe presets are computed live from the panel's native resolution (85 / 75 / 67 / 50 %), and from the density in force there, so Android's own **Display size** (a density override, shown on the screen) keeps its UI size; plus custom and one-tap reset, which also resets that Display size. A custom width, height or density under half or over double the panel's own is shown as a percentage of it and needs a second yes (a typo guard, 4800 for 480, inside the absolute limits). A separate **UI size (DPI-only)** mode changes element size without touching the resolution — a stand-in for the **Smallest width** developer option that some OEMs (e.g. Huawei EMUI/HarmonyOS) disable. Its percentages follow the resolution you are actually on: with a resolution override active (say the 50 % preset), "100 % UI" keeps the same size on screen instead of doubling it. Reversible, no root, persists across reboot; **included in Backup/Restore** (override or `wm size`/`wm density` reset). |
 | 10 | **Game performance monitor** | A game's real frame rate and frame pacing from SurfaceFlinger's own frame statistics, with a thermal row about every 5 s. Also works for SurfaceView games, where `gfxinfo` shows nothing. Android 10+. See [Game performance monitor](#game-performance-monitor). |
 | 11 | **Back** | — |
 
@@ -132,8 +154,8 @@ change with `adb shell wm size` / `adb shell wm density`. To see whether a chang
 
 Gaming → **4** gives one game its own frame-rate cap and render scale. A 60 fps cap on a 120 Hz phone is the most reliable no-root way to cut heat and stutter in long sessions, and a lower render scale gives the GPU fewer pixels to draw. The rest of the phone keeps its resolution and DPI (the **Display Scaler** changes the whole screen).
 
-- **Games only (13+).** Android applies Game Mode only to apps that declare `android:appCategory="game"`. DCX-neo checks this first and changes nothing for any other app: on 14+ through `cmd game list-modes` (`current mode: unsupported`, or the phone's own refusal from Android 15 QPR1 on), on 13 through `dumpsys game`, which lists games only. Android 12's render scale works for any app.
-- **FPS cap** (13+): 30, 40, 45, 60, 90, 120 or none. SurfaceFlinger holds a cap by skipping whole refreshes, so it works only while the screen runs at 2×, 3× … of it: 60 or 40 at 120 Hz, not 45. DCX-neo lists only the caps that one of the panel's refresh rates (from `dumpsys display`) is such a multiple of; if that read fails, it lists all six. The cap applies at once.
+- **Games only (13+).** Android applies Game Mode only to apps that declare `android:appCategory="game"`. DCX-neo checks this first (`cmd game list-modes` on 14+, `dumpsys game` on 13) and changes nothing for any other app. Android 12's render scale works for any app.
+- **FPS cap** (13+): 30, 40, 45, 60, 90, 120 or none. SurfaceFlinger holds a cap by skipping whole refreshes, so it works only while the screen runs at 2×, 3× … of it: 60 or 40 at 120 Hz, not 45. DCX-neo lists only the caps that fit one of the panel's refresh rates (from `dumpsys display`), or all six if that read fails. The cap applies at once.
 - **Render scale:** 100 / 90 / 80 / 70 / 60 / 50 %. It applies the next time the game starts, so DCX-neo offers to close the game (Y/N; unsaved progress is lost) once Android has confirmed the change. On Android 12 the change itself closes a running game, so DCX-neo asks before it sends the new scale, and before **Reset** too.
 
 | Android | What DCX-neo runs | How it is read back |
@@ -144,8 +166,8 @@ Gaming → **4** gives one game its own frame-rate cap and render scale. A 60 fp
 
 What it cannot promise:
 - **Not proven on screen.** A green result means "set and reported by Android". OEM game tools may override it; watch the frame rate to be sure.
-- **Android 13:** a game can opt out (`allowGameDownscaling` / `allowGameFpsOverride = false`), and the first 13 release (fixed in QPR1) drops the FPS cap of any app that carries manifest meta-data. The read-back catches both and says so. On 14+ Android applies a shell override even to a game that opted out. DCX-neo's entry replaces any entry Google shipped for that game, and Google Play services may put its own back at the next sync (**Tweaks → DeviceConfig server sync** can freeze that). 13's own `cmd game set` is not used: it refuses unless the game already has a Performance mode, and it forgets everything at reboot.
-- **Reset** goes back to Standard: `cmd game reset` + `cmd game mode standard` on 14+, read back as `current mode: standard`; `cmd game mode 1` + `cmd game reset` on 13; `cmd game downscale disable` on 12, read back in `dumpsys platform_compat`. On 12–13 it deletes a `game_overlay` entry only if DCX-neo wrote it (the `dcx=1` tag, or the `mode=1` the old Low/Medium options left) and reads it back as `null`; an entry Google shipped is left alone.
+- **Android 13:** a game can opt out (`allowGameDownscaling` / `allowGameFpsOverride = false`). The first 13 release (fixed in QPR1) also drops the FPS cap of any app that carries manifest meta-data. The read-back catches both and says so. On 14+ Android applies a shell override even to a game that opted out. DCX-neo's entry replaces any entry Google shipped for that game. Google Play services may put its own back at the next sync (**Tweaks → DeviceConfig server sync** can freeze that). 13's own `cmd game set` is not used: it refuses unless the game already has a Performance mode, and it forgets everything at reboot.
+- **Reset** goes back to Standard: `cmd game reset` + `cmd game mode standard` on 14+, read back as `current mode: standard`; `cmd game mode 1` + `cmd game reset` on 13; `cmd game downscale disable` on 12, read back in `dumpsys platform_compat`. On 12–13 it deletes a `game_overlay` entry only if DCX-neo wrote it (the `dcx=1` tag, or the `mode=1` the old Low/Medium options left), and reads it back as `null`. An entry Google shipped is left alone.
 - Game Mode is not in Backup or in the session undo file. **Reset** is its undo.
 
 #### Game performance monitor
@@ -175,7 +197,7 @@ Each run adds one line to `%USERPROFILE%\dcx_perf\<serial>_<package>.txt`: date,
 - On many Android 11+ phones the collector already runs for Android's usage statistics. Starting a run resets it, so the phone loses the frame counts it has not reported yet. DCX-neo asks before doing that and leaves the collector running afterwards.
 - If the collector was off, DCX-neo turns it on for the run, turns it off again and reads that back.
 - If the statistics hold data but did not move during the check, the phone's screen was probably off. DCX-neo says so: turn the screen on and start again, so that DCX-neo never turns off statistics the phone itself is collecting.
-- Before turning the collector on, DCX-neo sets a `debug.dcx.perfmon` marker and reads it back. If the marker cannot be set, the run does not start. If you close DCX-neo mid-run, the next visit to this screen turns the collector off and clears the marker. A reboot clears both.
+- Before turning the collector on, DCX-neo sets a `debug.dcx.perfmon` marker and reads it back. If the marker cannot be set, the run does not start. The marker names the DCX window that set it. If that window comes back to this screen after a cut-off run, it turns the collector off and clears the marker; any other window (also the next one after you closed DCX-neo mid-run) asks first, since a run may be going on there. A reboot clears both.
 
 **Limits.**
 - Menus, loading screens and pauses count as slow frames, so measure during play.
@@ -198,14 +220,14 @@ Two pages.
 |---|---|---|
 | 1 | **Toggle Power Saver** | `low_power` / `low_power_sticky` — real battery saver. |
 | 2 | **Toggle Animation** | Animation scales + related accessibility/blur flags. Off also pins long-press timeouts (see Tweaks). |
-| 3 | **Wi-Fi/BT scan and related** | `wifi_scan_always_enabled`, `ble_scan_always_enabled` (the key Android actually reads for "Bluetooth scanning" — earlier versions wrote `bluetooth_scan_always_enabled`, which is not an AOSP key and did nothing), scoring/netstats — not an OEM “auto Wi-Fi” switch. |
+| 3 | **Wi-Fi/BT scan and related** | `wifi_scan_always_enabled`, `ble_scan_always_enabled` (the key Android reads for "Bluetooth scanning"; earlier versions wrote `bluetooth_scan_always_enabled`, a non-AOSP key that did nothing), scoring/netstats — not an OEM “auto Wi-Fi” switch. |
 | 4 | **Toggle Sync (placebo key)** | Writes `master_sync_status` only — placebo on modern Android; kept for Backup round-trip. |
 | 5 | **Samsung motion (OEM)** | OneUI motion-gesture keys. Placebo on non-Samsung devices. |
 | 6 | **ZRAM preference (reboot)** | `zram_enabled` StorageManager preference; needs reboot; may no-op if the OEM has no zram toggle. |
 | 7 | **Aggressive saver constants** | Not OEM “Extreme power saving” — tweaks `battery_saver_constants`, power mode, related flags. **On** and **Off** both record the three lists (`battery_saver_constants`, `battery_tip_constants`, `activity_manager_constants`) and the two `device_config` flags in the session undo file before changing them. |
 | 8 | **Toggle Send Error** | Crash/diagnostic reporting keys (`send_action_app_error` + OEM extras). |
 | 9 | **ART lock profiling (dev)** | `device_config … disable_lock_profiling` — developer/debug only, not battery/FPS. |
-| 10 | **Toggle Logs/etc** | Broad log/metric silencing. **On** is a real revert, not a second pass of Off: it runs `cmd dropbox restore-defaults` (which re-reads the low-priority tag list and rate limit from framework resources) rather than re-applying the low-priority list, and it deletes the device_config flags it changed instead of writing a guessed value back. Does **not** freeze DeviceConfig server sync (that lives under Tweaks), no longer switches off SQLite durability ([why](#what-actually-works-vs-placebo)), and no longer deletes your `gpu_debug_layers` value. **On** now reverts everything **Off** sets, including `persist.*` props that survive reboot. |
+| 10 | **Toggle Logs/etc** | Broad log/metric silencing. **On** is a real revert: it reverts everything **Off** sets, including `persist.*` props that survive reboot. It also runs `cmd dropbox restore-defaults` and deletes the device_config flags it changed instead of writing a guessed value back. Does **not** freeze DeviceConfig server sync (that lives under Tweaks), no longer switches off SQLite durability ([why](#what-actually-works-vs-placebo)), and no longer deletes your `gpu_debug_layers` value. |
 | 11 | **Next Page** | — |
 | 12 | **Back** | — |
 
@@ -214,17 +236,17 @@ Two pages.
 | # | Option | What it does |
 |---|---|---|
 | 1 | **Toggle Log (For User Apps)** | `cmd package log-visibility` for each third-party app, Android 11+ (refused below, nothing sent). This is app-visibility debug logging, off by default: **On** turns it on, **Off** puts the stock state back. |
-| 2 | **Universal Toggle Logs/etc** | Sets/clears every `log.tag*` prop (`S` = Off; On clears them). |
+| 2 | **Universal Toggle Logs/etc** | **Off** sets each `log.tag*` property the phone has to `S`, except `persist.log.tag`, `log.tag` and `persist.log.tag.snet_event_log` (Developer options' logger switch and the security log) and read-only `ro.*`, and records each old value per phone in `dcx_profiles\logtags_off_<serial>.txt` first; a value that cannot be recorded is not changed. **On** puts the recorded values back (after an older DCX-neo's Off, with no record: it empties the ones at `S`). |
 | 3 | **Toggle Deviceidle Whitelist** | Bulk-remove apps from the Doze whitelist, or reset it. There is no add-one / remove-one entry here; system-app removal is guarded with a protected list. A line from the phone that is not a plain package name (letters, digits, `.` and `_`) is left alone, and the count is shown. Each removal counts only when the phone took it, and *Revert* reports after it ran. |
-| 4 | **Hibernate App** | Hibernate a specific package. **Android 14+ (API 34+) only** — earlier APIs are refused in-menu. It records the app's background app-ops and battery-optimisation exemption in the session undo file first, and changes nothing if the phone does not answer that read. It asks before clearing the app's shortcuts, pinned ones included. **Stock** puts the six app-ops back to their defaults rather than resetting every app-op, sets the restriction level back to `adaptive_bucket` (Android's own default, where `unrestricted` is a setting of its own), turns restart backoff back on, and says when the hibernation state could not be read. |
-| 5 | **Refresh Rate Lock** | Lock 60/90/120 Hz, adaptive (1–120), or restore. |
+| 4 | **Hibernate App** | Hibernate a specific package. **Android 14+ (API 34+) only** — earlier APIs are refused in-menu. It records the app's background app-ops and battery-optimisation exemption in the session undo file first, and changes nothing if the phone does not answer that read. It asks before clearing the app's shortcuts, pinned ones included. **Stock** puts the six app-ops back to their defaults rather than resetting every app-op. It also sets the restriction level back to `adaptive_bucket` (Android's own default, not `unrestricted`), turns restart backoff back on, and says when the hibernation state could not be read. |
+| 5 | **Refresh Rate Lock** | Lock 60/90/120 Hz, adaptive (1–120), or restore. Android 10 reads only the peak, so 90/120 there is a cap, not a lock (the screen says so); Android 9 and older read neither key, so nothing is sent. |
 | 6 | **Force Doze Now** | Force deep idle now; unforce; or show state. |
 | 7 | **App Hibernation (system-wide)** | Enable/disable Android 12+ system-wide hibernation. |
 | 8 | **Account Sync Toggle** | Writes `master_sync_status` only — **placebo on modern Android** (UI says so). Real Auto sync is not rootless-writable; kept for Backup/Restore round-trip. See [What works vs placebo](#what-actually-works-vs-placebo). |
-| 9 | **Voice Hotword Toggle** | Disable the always-on "Hey Google" pipeline. |
+| 9 | **Voice Hotword Toggle** | Writes `hotword_detection_enabled` only — **likely a placebo on a phone** (UI says so): Android defines it for Wear OS watches, and nothing in a phone's Android reads it. *Hey Google* on a phone is switched in the Google app (Hey Google & Voice Match). Kept for Backup/Restore round-trip. |
 | A | **Drain leaderboard + Wake-Lock Audit** | Which apps used the battery in the background since the last charge, ranked, with one key to open an app in App check. The raw Wake-Lock Audit report is its **W** (below). Android 12+, read-only. |
 | B | **Toggle Finish Activities** | toggles `always_finish_activities` via ADB (many Android builds report the value correctly but only fully honor it when enabled through Developer Options). |
-| C | **Per-app battery restrict** | One screen for a package: show inactive / standby-bucket / hibernation, then Light / Medium / Heavy / Unrestrict. Lighter than **Hibernate App** (no appops flood). Heavy needs API 34+ and records the app's battery-optimisation exemption in the session undo file before any change; if the phone does not answer that read, nothing is changed. Medium's restriction-level step needs Android 14 and is skipped below it, saying so. |
+| C | **Per-app battery restrict** | One screen for a package: show inactive / standby-bucket / hibernation, then Light / Medium / Heavy / Unrestrict. Lighter than **Hibernate App** (no appops flood). Hibernation (the readout, Heavy and Unrestrict's undo of it) needs Android 12+, as `cmd app_hibernation` does. Heavy records the app's battery-optimisation exemption in the session undo file before any change; if the phone does not answer that read, nothing is changed. Every Heavy step is counted, and the exemption line appears only when the app had one. The restriction-level step needs Android 14 and is skipped below it, saying so; Android 15 renamed its *hibernation* level to `force_stopped`, which DCX-neo sends there. Medium's *restricted* bucket needs Android 11, so older phones get *rare*, said on screen. |
 | D | **App check** | One app, one screen: everything in Android's own settings that can hold its notifications back, each with a verdict — force-stopped or never opened, paused, disabled, notification permission (13+), hibernated (12+), battery mode, standby bucket and idle, restriction level (14+). Then Android's own Restricted / Optimized / Unrestricted modes and a way back to the default. See [App check](#app-check). |
 | 0 | **Back** | — |
 
@@ -252,7 +274,7 @@ Two pages.
   - **W** opens the raw report.
   - **0** goes back.
 - Right after a full charge the list is empty or short, because the phone restarts the stats then.
-- Every line from the phone is checked before use. A line with any character other than letters, digits, spaces and `. _ : , -`, or a row whose numbers are not in the expected shape, is left out, and the count is shown.
+- A line from the phone with any character other than letters, digits, spaces and `. _ : , -`, or with numbers not in the expected shape, is left out, and the count is shown.
 
 **Wake-Lock Audit** (**W** on the leaderboard) collects the key battery dumps into one `%TEMP%` report: held wake locks (`dumpsys power`), top holders since charge (`batterystats`), Doze state (`deviceidle`), top wakeups (`alarm`) and CPU consumers (`cpuinfo`). It then opens the report in Notepad, pages it, or summarises it, with a guide for spotting the app draining your battery. The five dumps take about 5 s, with progress shown. **0**, **Q** or **4** go back to the leaderboard.
 
@@ -307,7 +329,7 @@ Limits:
 | 4 | **Run Compile App** | Compile a single package — pick a mode (`speed` / `speed-profile` / `verify` / `quicken` / `everything` / `everything-profile`) and name; both are validated and the package must be installed. |
 | 5 | **Run Clear Cache** | Trim or wipe app caches (wipe needs root). |
 | 6 | **SurfaceFlinger offsets (retired)** | The Hz profiles are gone — they could not take effect (below). **Remove** clears values an older DCX-neo set. |
-| 7 | **Run Clear Last Used** | Reset app usage timestamps. Needs Android 13 (API 33) or newer — below that the per-app command does not exist and the screen says so up front instead of printing a page of ticks. It no longer runs `blob_store clear-all-blobs`, which deleted every app's shared BlobStore data and had nothing to do with usage stats. |
+| 7 | **Run Clear Last Used** | A cleanup: the debug app, heap watches, unfinished shared-file uploads and the exit history Android keeps per app (which **Show broken apps** reads). Clearing every app's last-used time is a separate choice on Android 13+, said plainly: it is a test hook, and at the next idle check (within about 3 hours) Android puts each app it does not exempt in the *never used* standby bucket, with no alarms or background jobs until it is opened again. Nothing gets faster. It no longer runs `blob_store clear-all-blobs`, which deleted every app's shared BlobStore data. |
 | 8 | **Compile All Apps** | Recompile **every** app (modes below). |
 | 9 | **Animation Speed** | Set all three animation scales (0 / 0.5 / 0.75 / 1.0 / custom). Custom input is validated to the documented 0–2 range (comma decimals like `1,5` accepted). |
 | 0 | **Back** | — |
@@ -319,19 +341,16 @@ all-method compile + layouts + dexopt; uses the most storage/time). Compiling
 all apps can take **5–30+ min** and warms the device — keep it on a charger.
 
 **SurfaceFlinger offsets — retired.** The 60/90/120/144 Hz profiles wrote
-`debug.sf.*` phase offsets and durations, and each screen said *Done*. They could
-not take effect on a phone without root. SurfaceFlinger reads those properties
-once, when it starts (AOSP `VsyncConfiguration.cpp`). The shell user cannot
-restart SurfaceFlinger: `ctl.restart` is not among the properties shell may set
-(`system/sepolicy` `shell.te`). The reboot that does restart it clears every
-`debug.*` property first. The screen now says so, and **Remove** still clears
-values an older DCX-neo set this boot, reporting each one. To pin the refresh rate,
-use Battery → Refresh Rate Lock.
+`debug.sf.*` phase offsets and durations and said *Done*, but without root they
+could not take effect. SurfaceFlinger reads them only when it starts, shell
+cannot restart it, and the reboot that does restart it clears every `debug.*`
+property first. **Remove** still clears values an older DCX-neo set this boot,
+reporting each one. To pin the refresh rate, use Battery → Refresh Rate Lock.
 
 > **Dexopt/compile are version-aware** (no choice needed). On **API ≤ 33** DCX-neo
-> neo uses the classic `pm compile` / `pm bg-dexopt-job` path. On **API ≥ 34**
-> dexopt is ART Service, so it uses `pm compile -m <mode> -f -a` (dropping
-> removed flags like `--check-prof` / `--compile-layouts`) and prefers
+> uses the classic `pm compile` / `pm bg-dexopt-job` path. On **API ≥ 34**
+> dexopt is ART Service, so it uses `pm compile -m <mode> -f -a` and drops
+> removed flags like `--check-prof` / `--compile-layouts`. It prefers
 > `pm art dexopt-packages -r bg-dexopt`, falling back to `pm bg-dexopt-job`
 > where a build doesn't expose `pm art`.
 
@@ -343,21 +362,17 @@ Runs a curated batch in one pass: logging cleanup (WindowManager trace
 channels, dropbox rate limits), dexopt, `fstrim`, `am kill-all`, the
 phantom-process flag, `binder_calls_stats`, autofill logging off, `logcat -c`.
 Fastest way to a sensible baseline. It no longer writes SurfaceFlinger phase
-offsets — they could not take effect (see Optimize) — so it also no longer stops
-at step one when the refresh rate cannot be read. Each step is checked: the
-screen keeps every error in view instead of clearing it, ends with a passed /
-failed count, and posts its *Auto Setup Is Complete* notification only when
-nothing failed.
+offsets (they could not take effect; see Optimize), so it no longer stops at
+step one when the refresh rate cannot be read. Each step is checked: errors stay
+in view, the screen ends with a passed / failed count, and the *Auto Setup Is
+Complete* notification is posted only when nothing failed.
 
-Two things it used to do and no longer does. It **no longer pins the thermal
-status** at LIGHT: an override stops the phone reporting real heat until
-something clears it, which is a poor trade for a benefit nobody can point at
-(the Thermal screen still offers overrides deliberately, and can now clear
-them). And it no longer sets `persist.log.tag '*:S'` — liblog reads only the
-first character of that property as a level letter and `*` is not one, so the
-value was ignored and nothing was ever silenced. A bare `S` does work, but it
-hides crash logs too, so it is a decision to take rather than something to
-apply behind your back.
+It **no longer pins the thermal status** at LIGHT: an override stops the phone
+reporting real heat until something clears it, for a benefit nobody can point at
+(the Thermal screen still offers overrides, and can clear them). It also no longer
+sets `persist.log.tag '*:S'`: liblog reads only the first character as a level
+letter and `*` is not one, so nothing was ever silenced. A bare `S` works but
+hides crash logs too, so it is your call, not something to apply behind your back.
 
 > Auto Setup deliberately does **not** enable ANGLE (earlier versions did on
 > Android 12+, which crashed apps on some non-Pixel devices). ANGLE is opt-in
@@ -369,21 +384,25 @@ apply behind your back.
 
 Generates a timestamped report at `%TEMP%\dcx_report_<timestamp>.txt` (never
 overwritten, so you can compare before/after). It covers hardware (SoC, ABI,
-model), software (version, patch, build), memory in MB, storage, live state (uptime,
-CPU, battery level in %, temperature in °C, voltage in mV, status and health by name), display, **current values of the
-tweaks DCX-neo can change** (including `master_sync_status` labelled as placebo
-and DeviceConfig `sync_disabled_for_tests`), network mode, the first 20 Doze
-whitelist entries and the first 40 lines of `dumpsys meminfo --oom`. Properties
-that are not set are listed as `(not set)` rather than dropped from the report,
-so "no line" always means "not covered", never "not set". Open it in Notepad, paginate with `MORE`, show an inline
-summary (available RAM in GB, battery level and temperature), or **Diff vs previous report** (the lines only in the older and only in the newer CheckSetting run
-**of the same phone**). The last report is remembered per phone, by its adb serial,
-in `%TEMP%\dcx_last_report_path_<serial>.txt`, so Diff never compares two different
-phones. Over Wi-Fi the serial is usually `ip:port`, and Android 11+ picks a new port
-when wireless debugging restarts, so a report taken before that is not offered for Diff. The diff
-is saved next to the new report as `dcx_report_<timestamp>_diff.txt`. Generation is ~50 device
-queries (≈8 s) and prints step-by-step progress; the window can't take input
-until it finishes. On the report menu, **0** or **Q** also work as Back.
+model), software (version, patch, build), memory in MB, storage, live state
+(uptime, CPU, battery level in %, temperature in °C, voltage in mV, status and
+health by name), display, **current values of the tweaks DCX-neo can change**
+(including `master_sync_status` labelled as placebo and DeviceConfig
+`sync_disabled_for_tests`), network mode, the first 20 Doze whitelist entries
+and the first 40 lines of `dumpsys meminfo --oom`. Unset properties are listed
+as `(not set)` (and `(no answer)` when the phone did not answer), so a missing line always means "not covered". Generation is ~50
+device queries (≈8 s) with step-by-step progress. The window can't take input
+until it finishes.
+
+Open the report in Notepad, paginate with `MORE`, show an inline summary
+(available RAM in GB, battery level and temperature), or **Diff vs previous report**
+(the lines only in the older and only in the newer run **of the same phone**). The
+last report is remembered per phone, by its adb serial, in
+`%TEMP%\dcx_last_report_path_<serial>.txt`. Over Wi-Fi the serial is usually
+`ip:port`, and Android 11+ picks a new port when wireless debugging restarts. A
+report taken before that restart is not offered for Diff. The diff is saved next
+to the new report as `dcx_report_<timestamp>_diff.txt`. On the report menu,
+**0** or **Q** also work as Back.
 
 ---
 
@@ -396,16 +415,14 @@ permission those apps ask you to grant them.
 **Every write here is undo-protected**: the value is captured to
 `%USERPROFILE%\dcx_backups\dcx_explorer_undo_<timestamp>.bat` before anything
 changes, and all of these keys are also covered by [Backup](#backup--restore).
-What it records is the value from before your **first** change to that key this
-session, not your most recent one — so changing font scale 1.0 → 1.15 → 1.30 and
-then running the undo puts back 1.0. (It used to append a capture per write and
-replay them in order, which landed you on the middle value.) There is one
-session undo file per phone: switching to another phone or connection starts a
-new file, and the earlier one stays for its phone. A key whose first read got
-no answer is captured again at its next write; so are an app's background
-app-ops and Doze allowlist entry, and the DeviceConfig sync mode. The dark-theme
-switch is included: it writes `secure ui_night_mode` through the uimode service,
-and that is captured like everything else.
+The undo file records the value from before your **first** change to that key
+this session, so changing font scale 1.0 → 1.15 → 1.30 and then running the undo
+puts back 1.0. There is one session undo file per phone: switching to another
+phone or connection starts a new file, and the earlier one stays for its phone.
+A key whose first read got no answer is captured again at its next write. The
+same goes for an app's background app-ops and Doze allowlist entry, and for the
+DeviceConfig sync mode. The dark-theme switch (`secure ui_night_mode`) is
+captured too.
 The Tweaks menu shows the session/last undo and last backup paths; **[14] Undo /
 backups hub** opens them in Notepad, runs undo/restore (DCX-neo stays open), or opens the backups folder.
 
@@ -413,16 +430,16 @@ backups hub** opens them in Notepad, runs undo/restore (DCX-neo stays open), or 
 |---|---|---|
 | 1 | **Clock — show seconds** | `secure clock_seconds`. Applies live — SystemUI watches the key. Heavily skinned clocks (some OneUI) ignore it. |
 | 2 | **Battery percent** | `system status_bar_show_battery_percent`. Live on AOSP-based status bars. |
-| 3 | **Icon blacklist** | `secure icon_blacklist` — hide status bar icons (rotate, alarm, bluetooth, DND, VPN…). 15-slot picker plus free text; icons that answer to two names write both. Re-hiding an icon can't pile up duplicates. If the list on the phone holds a `!`, `^`, `*`, `?`, `;`, `=`, a space or a double quote, DCX-neo shows it but will not rewrite it, because the list it wrote back would not be the one it read. **Clear** still works. A list the phone did not answer for when the screen opened is not rewritten either; the screen reads it again. |
+| 3 | **Icon blacklist** | `secure icon_blacklist` — hide status bar icons (rotate, alarm, bluetooth, DND, VPN…). 15-slot picker plus free text; icons that answer to two names write both. Re-hiding an icon can't pile up duplicates. A list on the phone holding a `!`, `^`, `*`, `?`, `;`, `=`, a space or a double quote is shown but not rewritten, since it could not be written back intact; **Clear** still works. A list the phone did not answer for when the screen opened is not rewritten either; the screen reads it again. An empty list (`""`, every icon shown) is read as one, not as no answer. When the key is **not set**, SystemUI hides its own defaults (rotate and headset on AOSP; some makers differ), so the first Hide asks whether to keep those two hidden, **Show** offers to show them (an empty list), and showing the last hidden icon writes an empty list instead of deleting the key, which would hide the defaults again. **Clear** deletes the key: back to those defaults. |
 | 4 | **Demo mode** | Freezes the status bar into a clean fixed state — full signal, no clutter, 12:00 — for screenshots. Purely cosmetic; ends on exit or reboot. |
 | 5 | **QS tile editor** | `secure sysui_qs_tiles`. Add the tiles Android ships but doesn't show: `dream`, `font_scaling`, `qr_code_scanner`, `onehanded`, `reverse`, `hearing_devices`, `notes`, `reduce_brightness`… Add at the end or the front, remove, reset. Applies live. Existing OEM `custom(pkg/cls)` tiles are preserved (paren-aware split); typing a new `custom(...)` spec is still declined toward Shell. A list holding a `!` or a double quote is shown but not rewritten; **Reset** still works. A list that was not read, or could not be split into tiles, changes nothing: Remove says so instead of calling it the default list. |
 | 6 | **Volume cap** | The **software** safe-media-volume cap. ⚠️ see below. |
-| 7 | **Heads-up notifications** | `global heads_up_notifications_enabled` — pop-ups on/off for every app at once. Deleting the key is **not** a reset to how the phone shipped: SystemUI reads it with a default of *off*, so deleting it is the same as choosing off. Phones ship with the key already written to 1. |
+| 7 | **Heads-up notifications** | `global heads_up_notifications_enabled` — pop-ups on/off for every app at once. Deleting the key is **not** a reset to how the phone shipped: SystemUI reads a missing key as *off*, while phones ship with the key written to 1. |
 | 8 | **Font scale** | `system font_scale`, clamped 0.5–2.0 (outside that, layouts clip and dialogs lose buttons). Comma decimals accepted: `1,15` → `1.15`. |
 | 9 | **Long-press timeout** | `secure long_press_timeout`. ⚠️ Battery → Animation → **Off** also pins this key to 250 and **On** deletes it — whichever you run last wins. |
 | 10 | **Stay awake while charging** | `global stay_on_while_plugged_in`, a bitmask: AC=1, USB=2, wireless=4, dock=8 (add them; 0 = off). Deleting the key gives **AC only**, not off — PowerManagerService reads it with a default of `BATTERY_PLUGGED_AC`. Rough on an OLED panel over time. |
-| 11 | **Night** | Two different features share the name: **dark theme** (`cmd uimode night`) and **night light**, the warm blue-light filter (`night_display_*`). Both live here, labelled apart. |
-| 12 | **More device tweaks** | Camera gestures (double-tap power, twist to flip), charging sounds/vibration, storage low-space warning, battery-saver auto-trigger, freeform windows (needs a reboot, which the screen offers after a Y/N), default install location. |
+| 11 | **Night** | Two different features share the name: **dark theme** (`cmd uimode night`) and **night light**, the warm blue-light filter (`night_display_*`). Both live here, labelled apart. Dark theme's undo, and a profile holding `ui_night_mode` 0, 1 or 2, go through `cmd uimode night` too: Android applies a plain write of that key only after a reboot. When the key was not set before, or held a custom schedule, the undo is such a plain write, and the screen says it applies after a reboot. |
+| 12 | **More device tweaks** | Camera gestures (double-tap power, twist to flip), charging sounds/vibration (Secure on Android 10+, where Android reads them; Global below), storage low-space warning, battery-saver auto-trigger, freeform windows (needs a reboot, which the screen offers after a Y/N), default install location. |
 | 13 | **DeviceConfig server sync** | `device_config set_sync_disabled_for_tests` — freezes **remote DeviceConfig flag updates**, not Google/account sync. Modes: `none` (default), `until_reboot`, `persistent` (survives reboot; confirm). Previously a silent side effect of Battery → Logs Off. Some builds (EMUI 14 among them) implement the setter but **not** the readback; DCX-neo says so rather than displaying a mode it never read, and Backup skips the key instead of guessing. |
 | 14 | **Undo / backups hub** | Open or run the session/last undo `.bat` (DCX-neo stays open), open the backups folder, or open the last Backup file. Paths are shown on the Tweaks menu itself. After a run on Android 14+ that held `device_config` lines it notes that the count is what the phone accepted: without root such a value can be accepted and not kept. |
 | 15 | **Back** | — |
@@ -436,7 +453,8 @@ backups hub** opens them in Notepad, runs undo/restore (DCX-neo stays open), or 
 > switch: set it, reboot, and that session runs uncapped. To re-arm it after
 > each reboot without walking the menus, arm a
 > [Profile](#profiles) for re-apply after reboot. On Android 14+ a *sound dose* regime replaces the
-> old cap entirely; the screen offers its live levers instead.
+> old cap entirely; the screen offers its live levers instead where the build has the sound-dose
+> command (Android 14 QPR2 and newer; the screen says when yours does not).
 
 > **Dark theme won't budge?** Some ROMs lock night mode, and the uimode service
 > then refuses the change **silently**. DCX-neo prints the mode the device reports
@@ -447,60 +465,59 @@ backups hub** opens them in Notepad, runs undo/restore (DCX-neo stays open), or 
 ### Backup & Restore
 
 **Backup** reads the first-class Settings / `device_config` / props / Display
-Scaler (`wm`) / DeviceConfig sync targets DCX-neo toggles — **62 capture calls**
-(56 `settings`, 3 props, 1 `device_config`, 1 `wm`, 1 sync mode), including every
-[Tweaks](#tweaks) key — and writes a **stand-alone restore `.bat`** to
+Scaler (`wm`) / DeviceConfig sync targets DCX-neo toggles, including every
+[Tweaks](#tweaks) key. It makes **64 capture calls** (58 `settings`, 3 props,
+1 `device_config`, 1 `wm`, 1 sync mode) and writes a **stand-alone restore `.bat`** to
 `%USERPROFILE%\dcx_backups\dcx_backup_<timestamp>.bat`.
 
-**Backup tells you what it got.** The list lives in one routine
-(`:_bk_capture_all`), it prints which group it is on as it goes, and when it
-finishes it says how many values it captured and how many it had to skip:
+**Backup tells you what it got.** It prints which group it is on as it goes,
+and when it finishes, how many values it captured and how many it had to skip:
 
 ```
-Backup complete. 62 values captured.
+Backup complete. 64 values captured.
 ```
 ```
 Backup saved, but incomplete. Captured 41, skipped 21.
 ```
 
-A key is skipped either because the device didn't answer for it — a Wi-Fi ADB
-drop, or the settings service still coming up after a reboot — or because its
-value holds a double quote, which no `.bat` line can carry. The file records
-which, and why, on a `:: DCX_SKIP` line. Skipped keys are simply absent, so a
-restore leaves them exactly as they are; it will not delete them.
+A key is skipped if the device didn't answer for it: a Wi-Fi ADB drop, or the
+settings service still coming up after a reboot. A key whose value holds a double
+quote is skipped too, since no `.bat` line can carry it. The file records which,
+and why, on a `:: DCX_SKIP` line. Skipped keys are simply absent, so a restore
+leaves them as they are and does not delete them.
 
 **What Backup does *not* cover.** It is a curated list, not a snapshot of
 everything DCX-neo writes. Of the persistent keys each feature touches, Backup
 captures: Logs Off 1 of 87, Performance 1 of 11 (`low_power`), Wi-Fi/BT scanning
 2 of the 9 it writes, and **none** of Aggressive saver (5 keys), Send Error
-(10), Samsung motion (4) or Game Mode (per game; its **Reset** is the undo). The session undo file written by
-Tweaks, Explorer, profiles, the DNS screens and the saver screens covers what
-you actually changed in a session; Backup covers the curated set. Use both.
+(10), Samsung motion (4) or Game Mode (per game; its **Reset** is the undo).
+The session undo file written by Tweaks, Explorer, profiles, the DNS screens and
+the saver screens covers what you actually changed in a session. Backup covers
+the curated set. Use both.
 
 **Backups are tied to the phone they came from.** Each file records the device
 serial adb uses and the phone's own serial (`ro.serialno`), which is the same
-over USB and Wi-Fi. Restore compares them with the phone connected now: the
-same phone under its other connection is restored there, and a different phone
-is named and refused, instead of writing one phone's screen
-resolution, density and delete lines onto another. Files written by older DCX-neo
-versions carry no serial; those still restore, with a line saying the device
-could not be verified. A serial is recorded only if it is made of letters,
-digits and `. : - _ [ ]`. That covers USB serials, `emulator-5554`, `ip:port`
-and the mDNS names Android 11+ wireless debugging uses. Any other serial would
-be parsed again, as batch code, when the `.bat` file runs. So the file is
-written untagged instead, and DCX-neo prints a `[WARN]` saying so. The same applies
-to the Tweaks undo file; there DCX-neo waits for a key, because the next screen
-would clear the warning. Restore says such a file does not record which phone
-it came from, and it says the same of a file written while adb reported no
-serial at all. Only files from older DCX-neo versions are described as predating
-device tagging.
+over USB and Wi-Fi. Restore compares them with the phone connected now. The
+same phone under its other connection is restored there. A different phone is
+named and refused rather than given another phone's screen resolution, density
+and delete lines. Files from older DCX-neo versions carry no serial. They still
+restore, with a line saying the device could not be verified.
 
-**A value the file cannot carry is never written as if it could.** If a setting
-contains a double quote — a Material You theme blob, for instance — the restore
-file gets a comment naming the key instead of a mangled command. And a key the
-device did not answer for is recorded as a comment too, not as a `delete`:
-empty output means the read failed, while Android prints the literal word
-`null` for a key that genuinely is not set.
+A serial is recorded only if it is made of letters, digits and `. : - _ [ ]`
+(USB serials, `emulator-5554`, `ip:port` and the mDNS names Android 11+ wireless
+debugging uses). Any other serial would be parsed as batch code when the `.bat`
+file runs, so the file is written untagged and DCX-neo prints a `[WARN]`. The
+same goes for the Tweaks undo file, where DCX-neo also waits for a key so the
+next screen does not clear the warning. For such a file, or one written while
+adb reported no serial, Restore says it does not record which phone it came
+from. Only files from older DCX-neo versions are described as predating device
+tagging.
+
+**A value the file cannot carry is never written as if it could.** A setting
+holding a double quote (a Material You theme blob, for instance) becomes a
+comment naming the key, not a mangled command. A key the device did not answer
+for becomes a comment too, not a `delete`: empty output means the read failed,
+while Android prints the literal word `null` for a key that is not set.
 
 **ADB path:** those `.bat` files live under `%USERPROFILE%\dcx_backups` — *not* next to DCX-neo’s local `adb\` folder. New backup/undo scripts:
 
@@ -549,30 +566,31 @@ Values are also read with delayed expansion **off**, so a value containing `!`
 is captured whole; older files could store `Hi!There!` as `Hi` and then restore
 that shortened text over your setting (see [Troubleshooting](#troubleshooting)).
 
-**Backup refuses to run without the device attached, on purpose.** Reading a key
-that the device doesn't answer for looks *identical* to a key that's genuinely
-unset — both come back empty — and unset is recorded as *"delete this on
-restore"*. A backup taken with the cable out would therefore be a file that
-**erases** your settings instead of restoring them, so DCX-neo checks the device is
-there first and declines rather than write that.
+**Backup refuses to run without the device attached, on purpose.** With no
+phone answering, every read would be skipped and the file would hold nothing to
+restore, so DCX-neo checks the device is there first and writes none. A key the
+phone does not answer for during a backup is skipped and counted, never recorded
+as a delete; a key that holds an empty value is restored as empty. If every read
+fails, the backup says the phone stopped answering and deletes the empty file, and
+Restore refuses a file with no restore commands.
 
 **And it only says `Backup complete.` once it has checked the file is really
-there** with real content in it. `%USERPROFILE%\dcx_backups` is exactly the sort
-of folder antivirus and Controlled Folder Access guard; if the writes are
-blocked, you get a clear failure and how to fix it — not a backup you *think*
-you have and find out about later. **Restore reports what actually happened.** 
-It's a long run of ADB writes — if the cable is pulled, wireless ADB drops or 
-authorisation expires part-way, the rest silently do nothing. Newer backup files 
-count every write and end with `[OK] n restored` or `[WARN] n restored, m FAILED`
-naming the failures; DCX-neo also re-checks the device is still connected afterwards, 
-which covers backup files made before this existed. Restoring twice is harmless.
+there** with real content in it. Antivirus and Controlled Folder Access guard
+folders like `%USERPROFILE%\dcx_backups`; if the writes are blocked, you get a
+clear failure and how to fix it, not a backup you only *think* you have.
+**Restore reports what actually happened.** If the cable is pulled, wireless ADB
+drops or authorisation expires part-way through its run of ADB writes, the rest
+silently do nothing. Newer backup files count every write and end with
+`[OK] n restored` or `[WARN] n restored, m FAILED` naming the failures; DCX-neo
+also re-checks the device is still connected afterwards, which covers older
+backup files. Restoring twice is harmless.
 
 Because it's a normal batch file you can run it directly without DCX-neo (double-click 
 holds the window until you press a key), edit out lines you don't want, or share it to 
-reproduce settings elsewhere. **Restore** lists backups (newest first; a renamed file holding `!`, `%` or `^` is listed and picked under its own name), shows which device the chosen file
+reproduce settings elsewhere. **Restore** lists backups (newest first, 17 a page with **M** for more; a renamed file holding `!`, `%` or `^` is listed and picked under its own name), shows which device the chosen file
 came from, confirms, then applies it with `/nopause` so DCX-neo stays open. To open
-the backups folder in Explorer, use **[14] Undo / backups hub** — Restore itself
-only restores, and the hub only opens files and runs undo scripts.
+the backups folder in Explorer, use **[14] Undo / backups hub**; Restore itself
+only restores.
 
 #### Preview — what would this restore actually change?
 
@@ -580,8 +598,8 @@ At the confirmation prompt, **[P]** re-reads every key the backup covers from
 the phone as it is *now* and compares the two. It writes nothing to the device.
 
 ```
- In the backup : 62 restore commands
- On the phone  : 62 values readable right now
+ In the backup : 64 restore commands
+ On the phone  : 64 values readable right now
  Would change  : 3
 
 Restoring would write these - the phone holds something else today:
@@ -596,14 +614,13 @@ answered: with nothing read, the screen says the phone gave no values and makes
 no claim about the restore. Long values, such as a quick-settings list of many
 tiles, are compared whole. From there you can open the full
 comparison (the lines only in the backup, and only on the phone) in Notepad or page it in the window, then go back to the
-prompt and decide. The reading pass is ~62 adb round trips, about six seconds,
+prompt and decide. The reading pass is ~64 adb round trips, about six seconds,
 and the screen says so rather than sitting blank.
 
-Two cases it refuses rather than guessing: a backup written by an **older DCX-neo**
-passes its command to the helper as an argument instead of in a variable, so
-there is nothing to line up — it says so instead of reporting "no differences",
-and such files still restore normally. A file with no `:dcx_main` section is
-truncated or isn't a DCX-neo backup, and it says that too.
+It refuses two cases rather than guessing. An **older DCX-neo** backup's commands
+cannot be lined up, so it says so instead of reporting "no differences". Such files
+still restore normally. A file with no `:dcx_main` section is reported as truncated
+or not a DCX-neo backup.
 
 ---
 
@@ -612,46 +629,48 @@ truncated or isn't a DCX-neo backup, and it says that too.
 A quick, repeatable micro-benchmark: a timed CPU loop (lower is better), then a
 32 MB sequential write and a 32 MB sequential read with `dd` (higher M/s is
 better). The write ends with `conv=fsync`, so it is timed until the data is on
-storage, and the read uses `iflag=direct`, so it comes from storage rather than
-the copy still in RAM. Both options are in toybox `dd`'s own help. An older `dd`
-without them gets the plain command, labelled as including the cache (write) or
-as memory speed (read). Run it before and after optimising to compare. Uses a
-portable shell loop, so it works on devices that lack `seq`.
+storage, and the read uses `iflag=direct`, so it comes from storage, not RAM. An
+older `dd` without them gets the plain command, labelled as including the cache
+(write) or as memory speed (read). Run it before and after optimising to compare.
+Works on devices that lack `seq`.
 
 ---
 
 ### App Manager
 
-App-level controls (background restriction + debloat), main menu **14**. **Everything here is reversible.**
+App-level controls (background restriction + debloat), main menu **14**. Background restriction is reversible; Debloat says before each removal how the app can come back.
 
 | # | Option | What it does |
 |---|---|---|
-| 1 | **Restrict app background** | Asks for a package, then sets Android's own **Restricted** mode the way Settings does: `RUN_ANY_IN_BACKGROUND` (and the legacy `RUN_IN_BACKGROUND`) → `ignore`, and off the Doze allowlist (it asks first if the app is on it). Read back, recorded in the session undo file, then [App check](#app-check) opens. Earlier versions wrote `deny`, which no Settings version shows correctly: 9–11 grey the switch out ("App not allowed to run in background"), 12–15 show no mode, 16 calls it Unrestricted. |
+| 1 | **Restrict app background** | Asks for a package, then sets Android's own **Restricted** mode the way Settings does: `RUN_ANY_IN_BACKGROUND` (and the legacy `RUN_IN_BACKGROUND`) → `ignore`. If the app is on the Doze allowlist, it asks before taking it off. Read back, recorded in the session undo file, then [App check](#app-check) opens. Earlier versions wrote `deny`, which Settings shows wrongly: greyed out on 9–11 ("App not allowed to run in background"), no mode on 12–15, Unrestricted on 16. |
 | 2 | **Allow app background** | Both ops back to `allow`. The Doze allowlist is left as it is, so the app ends up Optimized or Unrestricted; the session undo file restores an allowlist entry that Restrict took off. Read back and undo-recorded, then App check. |
-| 3 | **Debloat by package name** | Remove an app for the current user (`pm uninstall -k --user 0`). The name is checked against the Android package-name charset (a letter, then letters/digits/dots/underscores) *before* anything runs, then checked to be installed (a phone that does not answer the package list is said so, not taken as "not installed"), then confirmed; data kept. Only pm's own `Success` line counts as removed; a `Failure [...]` is shown and the screen ends in a warning. |
-| 4 | **Suggested bloatware** | Auto-detects your brand and lists only **vetted, safe-to-remove** packages that are **actually installed** (cross-vendor Facebook, optional Google apps, plus Xiaomi / Transsion / Samsung / Huawei sets). The package list is read fresh for each group; if the phone does not answer, the screen says so instead of *None of this group's packages are installed*. |
-| 5 | **List installed packages** | Dump all packages — or user/updated apps (`-3`) where bloat usually lives — to Notepad. |
-| 6 | **Restore a removed app** | Bring a debloated app back (`pm install-existing --user 0`). Part of a name lists only apps removed for this user. |
+| 3 | **Debloat by package name** | Remove an app for the current user (`pm uninstall -k --user 0`). Before anything runs, the name must be a valid package name (a letter, then letters/digits/dots/underscores) and installed (a phone that does not answer is said so, not taken as "not installed"). DCX-neo then says whether it is a system app (`pm list packages -s`): one comes back through Restore or a factory reset, any other app is uninstalled and only its store brings it back, which the screen says in yellow before you confirm. Data kept. Only pm's own `Success` line counts as removed; a `Failure [...]` is shown and the screen ends in a warning. |
+| 4 | **Suggested bloatware** | Auto-detects your brand and lists only **vetted, safe-to-remove** packages that are **actually installed** (cross-vendor Facebook, optional Google apps, plus Xiaomi / Transsion / Samsung / Huawei sets). The package list is read fresh for each group, for this user only (`--user 0`: Android 13+ otherwise merges a work profile or Second Space, and an app removed here would be listed again); if the phone does not answer, the screen says so instead of *None of this group's packages are installed*. An app that is not a system app is marked `*`: it is uninstalled, not hidden. |
+| 5 | **List installed packages** | Dump this user's packages to Notepad: all of them, or third-party apps only (`-3`, which leaves out system apps and their updates, and so most preinstalled bloat). |
+| 6 | **Restore a removed app** | Bring a debloated system app back (`cmd package install-existing --user 0`). Part of a name lists only apps removed for this user. Android 8+: Android 7.1 and older have no such command, so there only a factory reset brings it back, and the screen says so. |
 | 7 | **Back** | — |
 
 **How removal works (and why it's safe).** Debloat uses `pm uninstall -k --user 0`: 
 the app is removed only for the current user and its data is **kept** (`-k`). 
-The APK stays in `/system`, so you can restore it any time via **option 6** or 
-a **factory reset**. OTA updates may also bring packages back.
+A system app's APK stays in `/system`, so you can restore it via **option 6** 
+(Android 8+) or a **factory reset**. OTA updates may also bring packages back. 
+An app that is not part of the system image (one from a store, or some preloads) 
+is uninstalled instead: only its store brings it back, and DCX-neo says so first.
 
 > **⚠️ Debloat warnings**
 > - Only remove apps you recognise — removing a critical package can cause a
->   **bootloop**. DCX-neo hard-blocks known offenders, including
->   **`com.hoffnung`** (looks like bloat on Transsion Tecno/Infinix/itel
->   phones but bootloops them), plus system UI, phone, settings, telephony
->   providers, and Huawei core services (`com.huawei.hwid`, push, FIDO/`hwasm`, OTA).
+>   **bootloop**. DCX-neo hard-blocks known offenders, including system UI, phone,
+>   settings, the settings and telephony providers, the permission controller,
+>   Huawei core services (`com.huawei.hwid`, push, FIDO/`hwasm`, OTA) and Xiaomi's
+>   Find Device and Security. It also blocks **`com.hoffnung`**, which looks like
+>   bloat on Transsion Tecno/Infinix/itel phones but bootloops them.
 > - The **Suggested** lists only ever show packages that are both
 >   community-vetted as safe *and* installed. Confirmation is **per list, not
 >   per app**: one `Y` removes the whole group that was printed above the
->   prompt, so read the list before answering. Sources are UAD-NG and community
->   debloat guides.
-> - If something breaks after a debloat, use **Restore** (option 6) or reboot;
->   a factory reset restores everything.
+>   prompt, so read the list before answering. An app marked `*` is not a system
+>   app and is uninstalled. Sources are UAD-NG and community debloat guides.
+> - If something breaks after a debloat, use **Restore** (option 6, Android 8+)
+>   or reboot; a factory reset restores every removed system app.
 
 ---
 
@@ -659,46 +678,80 @@ a **factory reset**. OTA updates may also bring packages back.
 
 Run DCX-neo over Wi-Fi with no cable. Reachable from the main menu (**13**) or from the startup screen when no USB device is found (**[W]**).
 
-| # | Option | What it does |
+It is one screen. Every phone DCX-neo can see gets a row — on the USB cable, or on this Wi-Fi with Wireless debugging on — read fresh from adb, with what its number does next:
+
+```
+         Phone                Status       Address                Number does
+  * [1]  Pixel 8              connected    192.168.1.23:41235     use it   or D1 = disconnect
+    [2]  Galaxy A54           USB          USB cable              use it   or T2 = cable to Wi-Fi
+    [3]  Galaxy S23           paired       192.168.1.40:37811     connect
+    [4]  R5CT10ABCDE          NEW + code   192.168.1.52:42751     pair: type 4 and the code
+    [5]  9A251FFAZ00          NEW          192.168.1.61:43399     connect, else pair (guided)
+```
+
+| Status | Meaning | Its number |
 |---|---|---|
-| 1 | **Pair with code** | Android 11+ one-time pairing. Open *Pair device with pairing code* on the phone (keep it open: the code dies when it closes); DCX-neo lists the dialog it finds on the network, so you pick a number and type only the **6-digit code**. Typing the `ip:port` still works. |
-| 2 | **Connect** | Lists the phones on the network with Wireless debugging on, by name for a phone connected before, with its current port. Pick a number, or type `ip[:port]` from the **main** Wireless-debugging screen (plain IP assumes port 5555). Success is read from adb's own answer, since `adb connect` exits 0 either way. |
-| 3 | **Enable over USB** | Classic method for any Android version: flips adbd to TCP/IP on port 5555 (`adb tcpip 5555`) while the cable is attached, auto-detects the phone's Wi-Fi IP from `ip route` (only an IPv4 address made of digits and dots is offered; otherwise it asks you to use option 2), and offers to connect immediately. Reverts on reboot or via option 5. |
-| 4 | **Disconnect** | Drop all Wi-Fi connections (USB unaffected). |
-| 5 | **Back to USB** | `adb usb`, for devices switched with option 3 only. If `adb usb` fails — which it does for an Android 11+ Wireless-debugging connection, where the toggle on the phone is the only way back — it says so rather than reporting Done. |
-| 6 | **Help** | Where to find the ports/code, per-version notes (incl. Huawei EMUI/HarmonyOS builds that hide the pairing dialog — option 3 works there). |
-| 7 | **Select target device** | Pick which attached device DCX-neo talks to when more than one is present. Sets `ANDROID_SERIAL`, so every later adb call follows without any `-s` flags. |
-| 8 | **Back** | — |
+| **connected** / **USB** | adb has it. `*` marks the phone DCX-neo sends its commands to. | **Use it**: back to the main menu with that phone. This replaces *Select target device*. |
+| **paired** | Wireless debugging is on and this PC is trusted: adb's own pairing list (`%USERPROFILE%\.android\adb_known_hosts.pb`) holds the phone, or DCX-neo connected it before. | **Connect**, by the phone's network name as adb's own auto-connect does, so adb does not list it twice. If its pairing dialog is also open and the phone refuses, DCX-neo asks for the code at once. |
+| **NEW + code** | Not paired; its *Pair device with pairing code* dialog is open. | **Pair**: type the 6-digit code when asked, or the row and the code together (`4 482913`). adb then connects it. |
+| **NEW** | Not paired; the dialog is closed. | **Connect, else pair**: one connect first (a PC the phone already trusts over USB gets in without pairing). If refused, DCX-neo waits up to 60 s for the pairing dialog and asks for its code. |
+| **pair again** | It refused this PC just now: it forgot it, or was reset. adb's pairing list never forgets a phone, so only a refusal shows this. | **Pair**, as above. |
+| **on 5555** | An `adb tcpip` phone: Android 10 and older, or one put on Wi-Fi with **T**. | **Connect**, no pairing. |
+| **offline** | A Wi-Fi connection adb lost. | Drops it and connects again. |
+| **allow USB?** | USB debugging is not allowed yet. | Waits up to 30 s for **Allow** on the phone. |
+
+The other keys on the same screen:
+
+| Key | What it does |
+|---|---|
+| **Enter** | The default printed in the prompt: back to the menu with the phone in use, else connect the one paired phone, else pair the one phone whose dialog is open, else look again. A default that just failed is not offered again. |
+| **P** | Pair a new phone: the code for the one open dialog, or wait up to 60 s for one to open (**Q** stops). Typing the 6-digit code alone does the same when one dialog is open. |
+| **Q** | Pair with a QR code: see *Pairing with a QR code* below. |
+| **R** | Look again. |
+| **D** / **D2** | Disconnect every Wi-Fi connection / only row 2 (both its entries, when adb has it twice). USB is untouched. |
+| **T** / **T2** | Cable to Wi-Fi, any Android version. It reads the phone's Wi-Fi IPv4 address from `ip route`, runs `adb -s <serial> tcpip 5555`, then after one yes connects `ip:5555` and makes that the phone in use. **U** or a reboot undoes it. |
+| **U** / **U2** | Back to cable mode: `adb usb` for a phone on Wi-Fi through `adb tcpip`, judged by whether adb still lists it 6 s later. A phone on Android 11+ Wireless debugging is refused without asking adb, because `adb usb` cannot end that: **D** drops its connection, and the toggle on the phone turns Wireless debugging off. |
+| **H** | Help. From there **L** shows adb's raw lists (`adb version`, `adb mdns check`, `adb devices -l`, `adb mdns services`, and whether adb's pairing list exists) for when the screen looks wrong. |
+| **B** | Back. With the phone in use attached, straight to the menu; with another attached, the device picker, which asks only when there are two. With nothing attached: back to the startup screen if you came from there; from the main menu the first **B** warns and the second goes. |
+| `ip[:port]` | Connect to that address; a bare IP means port 5555. The address of an open pairing dialog asks for its code instead, and `ip:port 482913` pairs there. |
+
+**Quick access.** When the screen opens with nothing connected and exactly one paired phone waiting, DCX-neo connects it once by itself; not while adb lists a device DCX-neo cannot read, and never with `DCX_WADB_NOAUTO=1` set. Coming from the startup screen's **[W]**, it then starts DCX-neo with that phone after 3 s (**S** stays). Every connect, pair and **T** makes that phone the one in use, so **Enter** goes straight back.
+
+**Pairing with a QR code (Q).** Android 11 and newer can also pair by scanning. **Q** draws a code; on the phone open *Developer options → Wireless debugging → Pair device with QR code*, scan it, and keep that screen open until DCX-neo says *Paired*. The phone then announces itself on the network, and DCX-neo listens two ways: adb's own search, and its own question, which it also sends straight to the phone's IP (typed with **I**, or remembered from an earlier pairing or connection in `dcx_profiles\wifi_ips.txt`). After pairing it connects the phone: adb's own connect first, else it asks the phone for its connect port, then looks for that port on the address it just paired with (up to 20 s, that address only; `DCX_QR_NOPORTS=1` turns the look off), and last asks for just the port. On the QR screen, **B** makes the code bigger or smaller (the bigger one needs a window about 46 rows tall, more than DCX-neo's own), **R** draws a new one, **I** asks for the phone's IP and checks that this PC can reach it, and **Q** stops.
+
+> **QR pairing may not work with a VPN or in a virtual machine.** A VPN on this PC can cut it off from the home network: AmneziaVPN's KillSwitch, on by default, blocks every device on the Wi-Fi while the VPN is connected, and with the AWG protocol it can also send home-network traffic into the tunnel. A virtual machine's NAT keeps the phone's announcement out. Disconnect the VPN; in a VM, press **I** and type the phone's IP, or bridge the VM's network. The QR screen notes a VPN or a VM it detects, and its timeout screen says what each address answered.
 
 > **Security note:** while Wireless debugging is on, any PC paired with the phone on the same network can run adb commands. Turn it off when done.
 
-**Finding phones.** The lists come from adb's own network search (mDNS). A phone keeps its name, `adb-<serial>-<id>`, across reboots and port changes, and DCX-neo remembers the model for each name in `dcx_profiles\wifi_phones.txt`. adb also reconnects a paired phone by itself when it sees it, under that name; the header and the device picker count such a connection as Wi-Fi. Nothing listed? The phone must be awake on the same network, not a guest Wi-Fi; a firewall may block the search (UDP 5353); and adb only searches network adapters that were up when its server started.
+**Finding phones.** The rows come from adb's own network search (mDNS). A phone keeps its name, `adb-<serial>-<id>`, across reboots and port changes. DCX-neo remembers each name's model in `dcx_profiles\wifi_phones.txt` and lists up to three of them under the rows as *here before, not seen now*. Nothing listed? The phone must be awake on the same network, not a guest Wi-Fi. A firewall may block the search (UDP 5353). adb 35.0.2 to 36 (DCX-neo ships 35.0.2) only searches network adapters that were up when its server started (adb 37 follows network changes). Typing works then: the main screen's `ip:port` connects, and the pairing dialog's `ip:port` with its code (`192.168.1.5:37000 482913`) pairs. Rows without an IPv4 address, odd names and another program's QR-code pairing are left out; DCX-neo's own QR code is on **Q**. A connection under a name DCX-neo cannot read is counted under the list instead. At most thirty phones are read, so a flood of names cannot stall the screen. Android 17 can announce a phone twice, naming its connection `adb-<serial>-<id> (2)._adb-tls-connect._tcp`. DCX-neo's adb command lines cannot carry the space in that name, so the startup wait, the device picker and this screen also connect such a phone at its `ip:port` and use that.
 
 > **More than one device attached?** adb refuses to act when it cannot tell which device
-> you mean — every command fails with *more than one device/emulator*. DCX-neo now picks a
-> target instead of walking into that: on startup, and again whenever this menu changes the
-> connection list, it enumerates the authorised devices and sets `ANDROID_SERIAL` to the one
-> you choose. One device is selected silently; two or more get a picker that labels each
-> entry **USB** or **Wi-Fi**. The header then shows which transport is in use.
+> you mean — every command fails with *more than one device/emulator*. So on startup DCX-neo
+> enumerates the authorised devices and sets `ANDROID_SERIAL` to the one you choose. One device
+> is selected silently. Two or more get a picker that labels each entry **USB** or **Wi-Fi** and
+> shows its model. In Wireless ADB a phone's number does the same. There, **B** brings the picker
+> back only when the phone in use is gone and two are attached. The header shows the transport.
 >
-> This matters most for a case DCX-neo creates itself: **Enable over USB** runs `adb tcpip 5555`
+> Only a serial made of letters, digits and `. _ : - [ ]` becomes the target (the brackets are for
+> IPv6 addresses). The serial goes to adb and into backup files, where a space, a `!` or a shell
+> character would change what runs. A device with any other serial is left out, and DCX-neo says
+> how many. If it is the only one attached, adb still uses it; DCX-neo just does not pin it.
+>
+> This matters most for a case DCX-neo creates itself. **T** runs `adb tcpip 5555`
 > and connects over Wi-Fi *while the cable is still attached*, so the same phone appears
-> twice — once by USB serial, once as `ip:5555`. Either entry works; the picker just makes
-> you say which. Pull the cable, or use **Disconnect**, if you would rather have one.
+> twice: once by USB serial, once as `ip:5555`. Either entry works; the picker just makes
+> you say which. Pull the cable, or use **D** and the row, if you would rather have one.
 
 The old standalone `wirelessadb.bat` is **removed** — this menu replaces it
 (that script only did `adb connect`, with no Android 11+ pairing support).
 `opencmd.bat` remains if you want to use ADB separately from DCX-neo. It opens a prompt
 already in the bundled `adb` folder, with that folder **on PATH** and the server started,
 then reports what is attached and in what state. The PATH part matters on hardened and
-enterprise Windows images: those set `NoDefaultCurrentDirectoryInExePath`, so cmd does not
-search the current directory for executables. Being *in* the adb folder was not enough
-there — every call failed and the script told you to install the platform-tools sitting
-right next to it. `adb` also keeps working after you `cd` somewhere else. A `!` in the
-folder's name is fine too, including when delayed expansion is on by default (the
-`DelayedExpansion` registry value that `cmd /?` describes) or `opencmd.bat` is started from a
-batch file that has it on — there it used to say *ADB was not found*. So is a `;`: that
-folder now goes on `PATH` in quotes, where it used to be split in two.
+enterprise Windows images, which set `NoDefaultCurrentDirectoryInExePath` so cmd does not
+search the current directory for executables. The PATH entry also keeps `adb` working after you `cd`
+elsewhere. A `;` in the folder's name is fine too, and so is a `!`, even when delayed
+expansion is on by default (the `DelayedExpansion` registry value that `cmd /?` describes)
+or `opencmd.bat` is started from a batch file that has it on.
 
 ---
 
@@ -710,22 +763,22 @@ one isn't. Reachable from the main menu (**15**).
 
 | # | Option | What it does |
 |---|---|---|
-| 1 | **Settings explorer** | `list` / `get` / `put` / `delete` across `system`, `secure` and `global`. Every write echoes the exact command, asks to confirm, shows a read-back, and saves the old value to an undo script first. Keys and values are whitelist-validated — anything with spaces or shell metacharacters is declined toward **Shell** rather than mangled. A key the phone does not answer for is reported as such, not shown as `null` (which is what an unset key reads), and nothing is written; **list** says so too instead of printing an empty table. |
+| 1 | **Settings explorer** | `list` / `get` / `put` / `delete` across `system`, `secure` and `global`. Every write echoes the exact command, asks to confirm, shows a read-back, and saves the old value to an undo script first. Keys and values are whitelist-validated — anything with spaces or shell metacharacters is declined toward **Shell** rather than mangled. A key the phone does not answer for is reported as no answer, not as `null` (an unset key), and nothing is written; **list** says so too rather than print an empty table. |
 | 2 | **Snapshot & diff** | Dump all three tables to `%USERPROFILE%\dcx_snapshots\`, flip a toggle in the device's own UI, dump again, diff. This tells you **exactly which key that toggle writes** — the fastest way to find OEM-specific settings DCX-neo doesn't know about. If the phone gives no values, nothing is saved and the screen says so. |
 | 3 | **Profiles** | Plain text in `%USERPROFILE%\dcx_profiles\`, one `namespace`\|`key`\|`value` (or `DELETE`) per line. **Check** a profile against the phone (writes nothing), **Apply** only the keys that differ (each read back), three **goal presets**, and **re-apply after reboot**. See [Profiles](#profiles). |
-| 4 | **Watch a key** | Poll one known `namespace`/`key` once per second while you flip a toggle on the phone. Auto-stops when the value changes (or press **Q**). Faster than snapshot/diff when you already know which table to watch. A poll the phone does not answer is reported and the watch goes on; it is not taken as a change. |
+| 4 | **Watch a key** | Poll one known `namespace`/`key` once per second while you flip a toggle on the phone. Auto-stops when the value changes (or press **Q**). Faster than snapshot/diff when you already know which table to watch. An unanswered poll is reported, not taken as a change, and the watch goes on. A key holding an empty value (`""`, such as `enabled_accessibility_services` with no service on) is told from no answer, so a change to or from it is seen. |
 | 5 | **Back** | — |
 
 #### Profiles
 
 | # | Option | What it does |
 |---|---|---|
-| 1 | **Save Tweaks-only profile** | The curated Tweaks keys, as the phone holds them now. A key that is not set is saved as `DELETE`. Saving under an existing name asks before replacing it, and a save with no values from the phone keeps no file. |
+| 1 | **Save Tweaks-only profile** | The curated Tweaks keys, as the phone holds them now. A key that is not set is saved as `DELETE`. Saving under an existing name asks before replacing it; the old file is replaced only once the new one is complete, and a profile that is read-only or in use is reported, not "saved". A save with no values from the phone keeps no file and leaves an existing one as it was. |
 | 2 | **Save full stack** | The same, plus the Battery/Gaming keys (animation, refresh, ANGLE, low_power, zram, scan-always, hotword…). |
-| 3 | **Check a profile** | Reads every key in the profile and compares it with the phone: `[+]` it matches, `[WARN] … differs: phone X, profile Y`, `[!]` no answer. Nothing is written. |
-| 4 | **Apply a profile** | Writes only the keys that differ, then reads each one back. Keys that already match are not written again (Android would not change anything for them). Ends in `[OK]`, or `[WARN] n passed, m failed`. A failed key shows what the phone reports and the adb exit code: 255 means the phone refused it, 1 means the connection dropped, and 0 with a wrong value means the phone accepted the write and ignored it. |
+| 3 | **Check a profile** | The pick lists profiles newest first, 23 a page with **M** for more. A profile is plain text, saved as ANSI or UTF-8; one saved as *Unicode* in Notepad is read too. Reads every key in the profile and compares it with the phone: `[+]` it matches, `[WARN] … differs: phone X, profile Y`, `[!]` no answer. Nothing is written. |
+| 4 | **Apply a profile** | Writes only the keys that differ, then reads each one back. Ends in `[OK]`, or `[WARN] n passed, m failed`. A failed key shows what the phone reports and the adb exit code: 255 means the phone refused it, 1 means the connection dropped, and 0 with a wrong value means the phone accepted the write and ignored it. |
 | 5 | **Goal presets** | Snappier, Longer battery, Easier to read (below). |
-| 6 | **Re-apply after reboot** | Arm one profile for this phone. DCX-neo checks it when the phone connects after a reboot. |
+| 6 | **Re-apply after reboot** | Arm one profile for this phone. DCX-neo checks it after a reboot, when DCX-neo starts or you leave Wireless ADB. |
 | 7 | **Open the profiles folder** | — |
 | 8 | **Back** | — |
 
@@ -735,12 +788,12 @@ Lines starting with `#` are ignored. Every line is validated again on Check and 
 
 | Preset | Key | Goal | Changed when the phone has |
 |---|---|---|---|
-| Snappier | `global` `window_animation_scale`, `transition_animation_scale`, `animator_duration_scale` | 0.5 | more than 0.5, or not set. 0 (animations off) is kept. For a window or animator scale that was not set, the `before_` file holds `1.0`, not `DELETE`: Android keeps the running scale when those two keys are deleted, until the next reboot. |
+| Snappier | `global` `window_animation_scale`, `transition_animation_scale`, `animator_duration_scale` | 0.5 | more than 0.5, or not set. 0 (animations off) is kept. For a scale that was not set, the `before_` file holds `1.0`, not `DELETE`: Android keeps the running scale when one of those keys is deleted, until the next reboot. The session undo file and Backup put an unset scale back as `1.0` for the same reason. |
 | Longer battery | `global low_power_trigger_level` | 20 % | less, or not set. A higher trigger is kept. |
 | | `system screen_off_timeout` | 30 s | longer. Not set means 15 s, so it is kept. |
 | | `system screen_brightness_mode` | 1 (automatic) | anything else |
 | | `system peak_refresh_rate` | 60 | more, `Infinity`, `0` (no cap), or not set. Android 10+ only, and only when the panel lists a mode above 60 Hz. |
-| | `system min_refresh_rate` | 0 (no floor) | more than 60, or `Infinity`. Android caps the rate at the larger of min and peak, so a high min would cancel the 60 Hz cap. Not set means 0, so it is kept. Same condition. |
+| | `system min_refresh_rate` | 0 (no floor) | more than 60, or `Infinity`. Android caps the rate at the larger of min and peak, so a high min would cancel the 60 Hz cap. Not set means 0, so it is kept. Android 11+ only (10 does not read it), and only when the panel lists a mode above 60 Hz. |
 | Easier to read | `system font_scale` | 1.3 | less, or not set |
 | | `secure long_press_timeout` | 1000 ms | less, or not set |
 | | `system status_bar_show_battery_percent` | 1 | anything else |
@@ -749,7 +802,7 @@ Lines starting with `#` are ignored. Every line is validated again on Check and 
 
 The 20 % battery-saver trigger only counts when battery saver is scheduled *Based on percentage*, and DCX-neo warns when the phone follows *your routine* instead. Battery saver never turns itself on while the phone is charging, and a USB cable charges it, so unplug to see it work. Font size 1.3 can clip text in some apps, and some skins ignore high-contrast text. Longer battery and Easier to read both set the screen timeout, and the one applied last wins. Each keeps its own `before_` file.
 
-**Re-apply after reboot.** Some values don't survive a reboot. Android sets the volume cap back to active at every boot and reads that key only while booting, so re-applying it after a reboot keeps the *next* boot uncapped. Use **6 → Arm a profile**, and DCX-neo keeps a copy of that profile for this phone in `dcx_profiles\rearm\`. When the phone connects after it has rebooted, DCX-neo checks the copy, lists the keys that drifted, and asks **Re-apply them now?** Nothing is written without **Y**, and each key is read back. It asks once per boot. DCX-neo recognises the phone by its own serial (`ro.serialno`), which is the same over USB and Wi-Fi. It spots a reboot by the kernel's `boot_id`, which is new at every boot. If the phone reports no usable serial or boot id, DCX-neo says so and does not arm it. If the phone is still starting up, or some keys can't be read, DCX-neo waits for the next connect. If you edit the profile later, arm it again. **6 → Turn it off** removes the copy. With nothing armed, connecting costs no extra adb calls.
+**Re-apply after reboot.** Some values don't survive a reboot. Android sets the volume cap back to active at every boot and reads that key only while booting, so re-applying it after a reboot keeps the *next* boot uncapped. **6 → Arm a profile** keeps a copy of that profile for this phone in `dcx_profiles\rearm\`. When DCX-neo starts, or you leave Wireless ADB, and the phone has rebooted since, DCX-neo checks the copy, lists the keys that drifted, and asks **Re-apply them now?** once per boot. A reboot sent from DCX-neo itself is checked at the next of those, not the moment the phone is back. Nothing is written without **Y**, and each key is read back. DCX-neo recognises the phone by its own serial (`ro.serialno`, the same over USB and Wi-Fi) and a reboot by the kernel's `boot_id`. A phone without a usable serial or boot id is not armed, and DCX-neo says so. If the phone is still starting up, or some keys can't be read, DCX-neo waits for the next check. If you edit the profile later, arm it again. **6 → Turn it off** removes the copy. With nothing armed, re-apply costs no extra adb calls when the phone connects (the leftover check makes its own, see [First run](#first-run)).
 
 ---
 
@@ -764,29 +817,51 @@ Main menu **9**. The interactive shell is item 1 here.
 | 3 | **Logcat capture** | The phone's crash log, or a recording of one app or everything while you reproduce a problem. |
 | 4 | **Bootloader info** | Reboots a USB phone to its bootloader, reads what it reports (unlocked, secure boot, slot, versions) and boots it back. Read-only. |
 | 5 | **Sideload an update** | Sends a full OTA package (`.zip`) to the phone's recovery with `adb sideload`. |
-| 6 | **Show broken apps** | Lists the apps that cannot work as installed - crashing, built for another processor type, built for an Android too old for this phone, or data left behind by apps that are gone - and removes the one you pick. |
-| 7 | **Back** | — |
+| 6 | **Show broken apps** | Lists apps that crash, apps built for another processor type or for an Android too old for this phone, and data left behind by apps that are gone. Removes the one you pick. |
+| 7 | **Fix a broken feature** | Fourteen symptoms, from "push messages broken" to "feature flags stopped updating", each checked against the leftover that causes it, with a fix that records its undo first and is read back. [Details](#shell--tools) below. |
+| 8 | **Back** | — |
 
-**Command library.** Each command shows what it runs and the Android version it needs before anything happens. One that only reads runs at once. One that changes the phone (`[change]`) asks first and shows its undo; one that deletes data (`[deletes]`) asks in red, and refuses the phone's storage apps (package names with `.providers.`, which hold contacts, messages and settings). Where a command needs an app or a number, DCX-neo asks for it: the app through the package picker, the number as digits only. A command that needs a newer Android than the phone has says so first, and a settings change shows the value it replaces. Output can be paged, opened in Notepad or saved to `%USERPROFILE%\dcx_logs`. **9** searches the notes and commands for a word. **F** on a command adds it to the favourites (**10**), kept in `dcx_profiles\library_favourites.txt`. The Android version each command needs was checked against the Android source code.
+**Command library.** Each command shows what it runs and the Android version it needs before anything happens. One that only reads runs at once. One that changes the phone (`[change]`) asks first and shows its undo. One that deletes data (`[deletes]`) asks in red, and refuses the phone's storage apps (package names with `.providers.`, which hold contacts, messages and settings). Where a command needs an app or a number, DCX-neo asks for it: the app through the package picker, the number as digits only. A command that needs a newer Android than the phone has says so first. A read runs anyway; a change or a delete is refused, as it is when the phone does not report its Android version, because an older Android can read the same words as another command (before Android 13, `pm clear --cache-only` ignores the option and deletes all of the app's data). A settings change shows the value it replaces. Output can be paged, opened in Notepad or saved to `%USERPROFILE%\dcx_logs`. **9** searches the notes and commands for a word. **F** on a command adds it to the favourites (**10**), kept in `dcx_profiles\library_favourites.txt`. The Android version each command needs was checked against the Android source code.
 
 **Logcat capture.** Everything is saved in `%USERPROFILE%\dcx_logs`.
-- **Crash log** reads the phone's own crash buffer (`logcat -b crash`, Android 5+): how many apps crashed and which.
-- **Record** starts from now, not from what the log already held, and **Q** stops it; the window title shows how long it has run. For one app, Android 12+ filters on the phone (`--uid`), Android 7–11 records the uid column and DCX-neo keeps that app's lines in a second `_app.txt` file, and older Android records everything and says so.
-- The recording runs as a hidden `adb` process whose PID DCX-neo keeps, so **Q** stops exactly that process, never one picked by window title. If the window is closed mid-recording, the next visit to this screen stops it. If the phone disconnects, the screen says the recording stopped by itself.
+- **Crash log** reads the phone's own crash buffer (`logcat -b crash`, Android 5+): how many apps crashed and which, Java crashes and native ones (the `>>> package <<<` header Android writes for a native crash).
+- **Record** starts from now, not from what the log already held, and **Q** stops it; the window title shows how long it has run. For one app, Android 12+ filters on the phone (`--uid`), Android 8–11 records the uid column and DCX-neo keeps that app's lines in a second `_app.txt` file, and older Android records everything and says so. When the whole log has lines but none from the app, the screen says that, not *Nothing was logged*.
+- The recording runs as a hidden `adb` process whose PID DCX-neo keeps, so **Q** stops exactly that process, never one picked by window title. If the window is closed mid-recording, the next visit to this screen, in any DCX window, stops it; each window keeps its own PID file with the PID of its window, so a recording another open window is making is left alone. If the phone disconnects, the screen says the recording stopped by itself.
 
 **Bootloader info.** USB only, and Windows needs a driver for the bootloader mode too: Google's USB Driver for a Pixel, the maker's driver for other phones. Without one, DCX-neo waits 60 s and says so, with how to start Android again. Every `fastboot` call has a 20 s limit, since `fastboot` can wait forever on a phone that stops answering. The values are shown as the bootloader sends them; one it does not answer is *not reported*. **S** saves the full `getvar all` list to `dcx_logs`.
 
 **Sideload an update.** For a full OTA package made for this phone, such as the ones phone makers publish. Stock recovery checks the package's signature and refuses one for another phone or an older build; a custom recovery checks nothing, so there only a package for this exact build is safe. USB only.
 - DCX-neo shows the file's SHA-256 to compare with the download page, and warns below 50 % battery.
 - Android 10+ can go straight to sideload mode (`adb reboot sideload`); older phones go to recovery, where you pick *Apply update from ADB*.
-- In sideload mode recovery answers success to adb whatever the install did, so `adb exit 0` only proves the transfer. DCX-neo reads the build before and after: **the build changed** is the real result. Packages over 16 GiB, or 2 GiB before Android 10, are refused.
+- In sideload mode recovery answers success to adb whatever the install did, so `adb exit 0` only proves the transfer. DCX-neo reads the build before and after: **the build changed** is the real result. The *before* is read only while the phone runs Android: a custom recovery would answer with its own build. Packages over 16 GiB, or 2 GiB before Android 10, are refused.
 
 **Show broken apps.** Read-only until you pick an app. One `dumpsys package` dump and one crash-history read give four kinds of finding:
-- **Crashed, stopped responding or failed to start.** Android 11+ keeps the last 16 exits of every app (`dumpsys activity exit-info`); the screen counts the ones that were a crash, a native crash, an ANR or a failed start, with the newest time. A force stop or a kill by the system is not counted. Android 10 and older have only the crash log since the phone last started, so the screen says which history it read.
-- **Built for another processor type.** An app whose native code is not in the phone's `ro.product.cpu.abilist` cannot be started by Android (it fails silently). On Android 14+ a 32-bit-only app on a 64-bit-capable phone is flagged too: Android warns at each start that it is not compatible.
-- **Built for an old Android.** An app whose target Android is below the phone's `ro.build.version.min_supported_target_sdk` gets Android's *built for an older version* warning at each start; it still runs.
-- **Data left behind** by apps that are no longer installed (listed by `pm list packages -u` only, or recorded without a package).
-System apps with a crash history are shown but never offered for removal - update them or clear their storage. A number removes a third-party app **with its data** (`pm uninstall --user 0`, no `-k`: on a one-user phone the app is gone for good and `install-existing` cannot bring it back, so keeping its data would only make the next leftover), or purges a leftover (`pm uninstall` for every user). Only `pm`'s own *Success* counts, and the phone is asked again afterwards; the list is then read fresh. A phone that does not hand over a list is said so, never read as *nothing found*. **S** saves the list to `dcx_logs`. The Android 11+ history and the package fields were checked against the Android source code; the phone's answers are parsed by one PowerShell pass and only names it validated reach cmd.
+- **Crashed, stopped responding or failed to start.** Android 11+ keeps the last 16 exits of every app (`dumpsys activity exit-info`). The screen counts the ones that were a crash, a native crash, an ANR or a failed start, with the newest time. A force stop or a kill by the system is not counted. Android 10 and older have only the crash log since the phone last started, so the screen says which history it read.
+- **Built for another processor type.** An app whose native code is not in the phone's `ro.product.cpu.abilist` cannot be started by Android (it fails silently). On Android 14+ a 32-bit-only app on a 64-bit-capable phone is flagged too: it runs, but Android warns when it starts that it is not compatible, until that warning is dismissed once.
+- **Built for an old Android.** An app whose target Android is below the phone's `ro.build.version.min_supported_target_sdk` gets Android's *built for an older version* warning when it starts, until that warning is dismissed once; it still runs.
+- **Data left behind** by apps that no user on the phone has installed (listed by `pm list packages -u` only, or recorded without a package). An app that a work profile, Private Space, Secure Folder or a second user still has, or that Android 15+ archived (it keeps the data to restore the app), is listed apart and never offered.
+System apps with a crash history are shown but never offered for removal - update them or clear their storage. A number removes a third-party app **with its data** (`pm uninstall --user 0`, no `-k`), or purges a leftover (`pm uninstall` for every user, after the phone confirms once more that no user has the app or keeps it archived). On a one-user phone the app is then gone for good and `install-existing` cannot bring it back, so kept data would only be the next leftover. Only `pm`'s own *Success* counts. The phone is then asked again and the list read fresh. A phone that does not hand over a list is said so, never read as *nothing found*. **S** saves the list to `dcx_logs`. The Android 11+ history and the package fields were checked against the Android source code.
+
+**Fix a broken feature.** Fourteen symptoms, each tied to the leftover that causes it: a tweak, a debloat or another tool can leave a setting behind long after it was forgotten, and a reboot does not clear most of them. Opening the list reads the phone once - one `adb shell` call whose answers the phone's own shell reduces to fixed words, ending with a marker line. Without the marker the phone did not answer, and nothing is judged: it never reads as *nothing found*. Each row is **[POSSIBLE]** (the leftover is there), **[ok]**, **[?]** (that part did not answer), **[-]** (not on this phone or this Android) or **[i]** (the card does its own check). A card shows what it found, what its fix does and does not do, and the exact commands, and changes nothing without **Y**. Before each change the old state goes into the session undo file - the same `dcx_explorer_undo_<timestamp>.bat` Tweaks uses, so **Tweaks → 14** runs it - and after it the phone is asked again: `[+]` only when the phone confirms, and the screen ends in `[OK]` or `[WARN]`. A change whose old state could not be read is not made, and the screen says so. A card with a part the phone did not answer says *nothing to fix in what could be checked*, never plain *nothing to fix*.
+
+| # | Symptom | What the card looks for | The fix (its undo is recorded first) | Android |
+|---|---|---|---|---|
+| 1 | Push messages or Google sign-in broken | Play services (`com.google.android.gms`) disabled or removed for this user, or Google Services Framework (`gsf`) disabled (the framework counts only where Play services is installed: without it, it carries no push); Play services' `RUN_ANY_IN_BACKGROUND`, `RUN_IN_BACKGROUND`, `WAKE_LOCK`, `START_FOREGROUND` or `INSTANT_APP_START_FOREGROUND` app-op at `ignore`; Play services set inactive (`am get-inactive`); its standby bucket rare, restricted or never | `pm enable --user 0`, `cmd package install-existing --user 0`, `cmd appops set … allow` (and a uid-level override is flagged if it still blocks), `am set-inactive … false`, `am set-standby-bucket … active`, each only for the part found. It undoes a deliberate de-Googling (Gaming → 1), and says so. The package, inactive and standby states are read again when the fix runs (`pm disable`, `pm disable-user`, or `pm disable-until-used`); anything no longer held back or without an answer is left alone. | removed / app-ops 8+, bucket 9+ |
+| 2 | Play Store missing or will not open | `com.android.vending` disabled, or removed for this user | `pm enable --user 0`, or `cmd package install-existing --user 0` | removed: 8+ |
+| 3 | A removed system app is missing | system apps removed for this user (`pm list packages -s -u` minus the installed ones); the first 15 by name are listed, App Mgr → 6 takes any by name | the one you pick: `cmd package install-existing --user 0`. Its undo removes it again and keeps its data (`pm uninstall -k --user 0`). | 8+ |
+| 4 | Animations instant or missing | an animation scale at 0: screens change at once, and at an animator duration scale of 0 loading spinners and other app animations stand still too. Battery → 2, Optimize → 9 and Accessibility's *Remove animations* write 0. | `settings put global <scale> 1.0`; the card says to leave them if you switched animations off | all |
+| 5 | Screen resolution or display size changed | a `wm size` or `wm density` override: everything looks bigger or smaller, and a size override of another shape than the panel boxes the picture in or cuts it off. Gaming → 9, the Display Scaler, sets both on purpose; Android's own *Display size* setting writes a density override, and a maker's resolution switch (Samsung's *Screen resolution*, for one) a size override of the panel's own shape. The card says to leave an override you chose. | `wm size reset`, `wm density reset`; the undo puts the override back | all |
+| 6 | Phone hot, but apps do not back off | the thermal status pinned (`IsStatusOverride: true`; Gaming → 2 and Gaming → 5 *Performance props* On pin it): the phone reports the pinned status instead of its real one, so apps and games that ease off when it gets hot never hear that it does | `cmd thermalservice reset`, the safe direction - the phone's own throttling never stopped. The status is read again when the fix runs. If it is not pinned, nothing is changed. The undo pins the old status again. | 10+ |
+| 7 | Battery saver acts oddly, or apps get killed | `battery_saver_constants` or `activity_manager_constants` set (Battery → 7 *Aggressive saver*, Gaming → 5 *Performance props*); `debug.force_low_ram` true when `ro.debuggable` is 1 (it does nothing on a user build and goes at a reboot) | `settings delete global …`, `setprop debug.force_low_ram ''` (clears the property to unset rather than writing `false`); once they are gone, Android's own defaults apply | all |
+| 8 | Apps restart when you switch back to them | `always_finish_activities` 1 (*Don't keep activities*, from Developer options or Battery page 2 → B): Android closes every screen you leave, so an app starts over when you switch back and can lose what you typed | `settings put global always_finish_activities 0` | all |
+| 9 | Crash logs or bug reports come out empty | `persist.log.tag` or `log.tag` starting with S, F, A, E or W (an older DCX's Logs Off wrote them, as can another tool). Android reads only that first letter, upper-cased (AOSP liblog): S or `false` silences every log, F and A keep only fatal-level lines, and E and W drop lower levels | `setprop <tag> ''` for the silencing tag(s) only; Battery → 10 **On** reverts the rest of Logs Off | all |
+| 10 | Installs not checked | `package_verifier_enable` 0 (Gaming → 3): Android 10 and older then skip the check before an install | `settings put global package_verifier_enable 1` | 10 and older; 11+ does not read it |
+| 11 | Location poor indoors | `wifi_scan_always_enabled` or `ble_scan_always_enabled` 0 (Battery → 3): location indoors leans on these scans, so with them off it is slower and less exact. Switching them off is also a privacy choice (Settings → Location → Location services), which the card says. | `settings put global <key> 1` | all |
+| 12 | Doze holds back system apps | system apps taken off Doze's system list (Battery page 2 → 3), as `dumpsys deviceidle` lists them: Doze then holds them back like any other app, so their alarms, sync and push can come late | `cmd deviceidle sys-whitelist reset`, after one undo line per app (`sys-whitelist -<app>`). A listed name that is not a plain package name stops the card - its undo line could not be written - and the card says so and holds, never *nothing to fix*. The removed list is read again when the fix runs. No answer, or an empty list, means the reset does not run. | 8+ |
+| 13 | One app's notifications are late | - | opens **App check** for the app you name; its Back returns to the list | 9+ |
+| 14 | Feature flags stopped updating | DeviceConfig sync frozen, `persistent` or `until_reboot` (Tweaks → 13; older DCX froze it in Battery → Logs Off): the phone takes no feature-flag updates from the server. Not account sync. | `device_config set_sync_disabled_for_tests none` | 11+ |
+
+A command the phone's Android does not have is not sent; when the phone does not say which Android it runs, a card that needs a newer one does not try either. On Android 7.1 and older a removed app cannot be put back (there only a factory reset brings it back), and cards 2 and 3 say so instead of *nothing to fix*. **R** reads the phone again, and the list is read again after every fix. **U** shows the findings you hid at connect (below) again from the next connect; when the phone does not answer, U says it could not tell which phone this is and changes nothing. The list's scratch files sit in this window's `%TEMP%\dcx_<number>\fixlib` and go at Exit.
 
 ---
 
@@ -807,59 +882,61 @@ reads** — they're stored but do nothing. DCX-neo focuses on commands with a **
 - **`wm size` / `wm density`** — real logical-resolution and DPI control
   (Display Scaler). Lowering the render resolution is a genuine, no-root way to
   gain GPU headroom and cut power draw; `wm size reset` / `wm density reset` fully revert it.
-- **`deviceidle force-idle`, app hibernation, `hotword_detection_enabled`** —
-  real battery switches.
-- **`cmd appops … RUN_ANY_IN_BACKGROUND deny`, `pm uninstall -k --user 0`** —
-  background restriction and (reversible) debloat (App Manager). It has to be
+- **`deviceidle force-idle`, app hibernation** — real battery switches.
+- **`cmd appops … RUN_ANY_IN_BACKGROUND ignore`, `pm uninstall -k --user 0`** —
+  background restriction and debloat (App Manager; a removed system app can be
+  restored, any other app is uninstalled). It has to be
   `RUN_ANY_IN_BACKGROUND`: Android checks the older `RUN_IN_BACKGROUND` only for
-  apps targeting below Android 8, so on anything modern denying that one alone
-  changes nothing. DCX-neo sets both.
+  apps targeting below Android 8. DCX-neo sets both.
 - **`clock_seconds`, `icon_blacklist`, `sysui_qs_tiles`** — real SystemUI
-  tunables. SystemUI *observes* these keys, so they apply live with no restart:
-  the tile list still reads from `sysui_qs_tiles` on current AOSP, content observer and all.
+  tunables. SystemUI *observes* these keys, so they apply live with no restart
+  (the tile list still reads `sysui_qs_tiles` on current AOSP).
 - **`audio_safe_volume_state`** — real, but honestly **per-boot**; Android
   re-arms it at every boot (see [Tweaks](#tweaks)).
 
 > **Not every toggle is effective.** The **Account Sync** switch writes
-> `master_sync_status`, which is a **placebo on modern Android** — nothing
-> reads it, and the real master-sync state lives in the sync framework
-> (`adb shell dumpsys content` → *Auto sync*), unreachable via `settings`
-> without root (on Android 17, writing `master_sync_status 0` left *Auto sync:
-> true* unchanged). It's kept only so Backup/Restore round-trips the value.
+> `master_sync_status`, a **placebo on modern Android**: nothing reads it.
+> The real master-sync state lives in the sync framework
+> (`adb shell dumpsys content` → *Auto sync*), which `settings` can't reach
+> without root. It's kept only so Backup/Restore round-trips the value. The
+> **Voice Hotword** switch is the same kind: `hotword_detection_enabled` is a
+> Wear OS key in Android's source, and *Hey Google* on a phone is a Google app
+> setting (Hey Google & Voice Match).
 
 > **Other honesty labels (Battery / Gaming / Optimize):** Samsung **Motion**
-> is OEM-only; **ZRAM** is a boot preference (may no-op); **Wi-Fi/BT scan**
-> is not an OEM “auto Wi-Fi” switch; the SurfaceFlinger Hz profiles are retired
-> (they could not take effect); **Performance props** are a debug/OEM dump.
+> is OEM-only. **ZRAM** is a boot preference (may no-op). **Wi-Fi/BT scan**
+> is not an OEM “auto Wi-Fi” switch. The SurfaceFlinger Hz profiles are retired
+> (they could not take effect). **Performance props** are a debug/OEM dump.
 
 > **Some famous tweaks are dead, and DCX-neo won't ship them as decoration.**
-> `policy_control` (the old immersive-mode key) — the framework class that
-> implemented it is **gone from AOSP**, so it stores fine and does nothing on
-> Android 11+. `sysui_qqs_count` — modern SystemUI no longer reads it.
-> `persist.log.tag "*:S"` was in this list on the wrong side until recently: it
-> looks like a universal log silencer and is not one, because liblog reads only
-> the **first character** of the property as a level letter and `*` is not one of
-> them. The whole value is ignored. A bare `S` does work — and silences crash logs
-> with everything else, which is why DCX-neo does not set it for you.
-> Tethering flags sit behind carrier entitlement checks that `settings` can't
-> touch. All three would look like features and be placebo, so they aren't in
-> the menus. If you want them anyway, **Settings Tools → Explorer** will write
-> them — declining a menu row isn't blocking you. Explorer accepts key names
+> `policy_control` (the old immersive-mode key) — the framework class behind it
+> is **gone from AOSP**, so on Android 11+ it stores fine and does nothing.
+> `sysui_qqs_count` — modern SystemUI no longer reads it.
+> `persist.log.tag "*:S"` looks like a universal log silencer and is not one:
+> liblog reads only the **first character** of the property as a level letter.
+> `*` is not a level letter, so the whole value is ignored. A bare `S` does
+> work, but it silences crash logs along with everything else, so DCX-neo
+> does not set it for you. Tethering flags sit behind carrier entitlement
+> checks that `settings` can't touch. All three would look like features and
+> be placebo, so they aren't in the menus. If you want them anyway,
+> **Settings Tools → Explorer** will write them. Explorer accepts key names
 > made of letters, digits and `_ . -`, and values made of letters, digits and
-> `_ . , : / = + -`, so a value containing spaces, `*`, `{` or `"` has to go in
+> `_ . , : / = + -`. A value containing spaces, `*`, `{` or `"` has to go in
 > through `adb shell settings put` by hand.
 
 > **And some tweaks are removed because they're harmful, not because they're
 > fake.** DCX-neo no longer writes `debug.sqlite.journalmode OFF`,
 > `debug.sqlite.syncmode OFF` or `debug.sqlite.wal.syncmode OFF` (they were in
-> Battery → **Logs Off** and Gaming → **Performance props**). Those switch off
-> SQLite's durability for **every database on the device**: `journalmode=OFF`
+> Battery → **Logs Off** and Gaming → **Performance props**), nor Logs Off's
+> `sqlite_compatibility_wal_flags` with `wal_syncmode=OFF`, which does the same
+> on Android 9 and nothing on 10 and newer (Logs On deletes it). Those switch off
+> SQLite's durability for **every database on the device**. `journalmode=OFF`
 > removes the rollback journal, so a transaction interrupted by a crash, a
-> kernel panic or a battery pull can't be rolled back and leaves a **corrupt
-> database**; `syncmode=OFF` and its WAL counterpart stop SQLite calling
-> `fsync`, so data an app believes is committed can vanish. What you'd be
-> trading away is contacts, messages and app state — for write throughput you
-> won't notice. `debug.sqlite.journalsizelimit` stays: it only caps the journal
+> kernel panic or a battery pull can't be rolled back and leaves a
+> **corrupt database**. `syncmode=OFF` and its WAL counterpart stop SQLite
+> calling `fsync`, so data an app believes is committed can vanish. You'd be
+> trading contacts, messages and app state for write throughput you won't
+> notice. `debug.sqlite.journalsizelimit` stays: it only caps the journal
 > **file size** after commit and costs nothing in integrity. Both revert paths
 > (Logs On, Performance Off) now clear the three props, so if you ran an older
 > DCX-neo and haven't rebooted, either one restores `fsync` immediately. Same
@@ -876,9 +953,9 @@ reads** — they're stored but do nothing. DCX-neo focuses on commands with a **
 ## Persistence & root
 
 - `settings put` and `device_config put` values (animation scales, refresh
-  rate, ANGLE, sync, hotword…) **persist** across reboots without root —
-  **except on Android 14+**, where most `device_config put` writes from the
-  shell need root (DCX-neo warns once via `_dcfg_warn` when that applies).
+  rate, ANGLE, sync, hotword…) **persist** across reboots without root. The
+  exception is **Android 14+**, where most `device_config put` writes from
+  the shell need root. DCX-neo warns once when that applies.
   `device_config set_sync_disabled_for_tests` is covered by Backup/Restore.
 - `setprop`-based changes (e.g. GPU renderer) apply immediately but **reset on
   reboot**; making them permanent needs root (Magisk module or `build.prop`).
@@ -888,8 +965,8 @@ reads** — they're stored but do nothing. DCX-neo focuses on commands with a **
 - Two keys are **deliberately not permanent**, because Android won't let them
   be: the **volume cap** is re-armed at every boot, and **freeform windows**
   need a reboot to take effect at all. For the first, arm a **Profile** under
-  [Profiles](#profiles) → **Re-apply after reboot**: when the phone reconnects
-  after a reboot, DCX-neo checks it and re-applies what drifted once you press Y.
+  [Profiles](#profiles) → **Re-apply after reboot**: after a reboot, when DCX-neo
+  starts or you leave Wireless ADB, it checks it and re-applies what drifted once you press Y.
   Android reads the volume-cap key only while it boots, so this keeps the *next*
   boot uncapped. That is the no-root, no-daemon equivalent of SetEdit's on-device
   boot queue.
@@ -900,27 +977,29 @@ reads** — they're stored but do nothing. DCX-neo focuses on commands with a **
 
 | Problem | Fix |
 |---|---|
-| **One app's notifications arrive late or not at all** | Battery → page 2 → **D App check**. It shows whether the app is force-stopped (Kill all, Force stop), paused, hibernated, Restricted, in a rare or restricted standby bucket, or has no notification permission. It fixes Android's own settings from the same screen. A phone maker's battery manager is outside what adb can see. |
+| **One app's notifications arrive late or not at all** | Battery → page 2 → **D App check** (also Shell & Tools → 7, card 13; card 1 there covers Play services itself). It shows whether the app is force-stopped (Kill all, Force stop), paused, hibernated, Restricted, in a rare or restricted standby bucket, or has no notification permission. It fixes Android's own settings from the same screen. A phone maker's battery manager is outside what adb can see. |
 | **"ADB not found"** on launch | Install Platform Tools and add to `PATH`, or put `adb.exe` in an `adb\` folder next to `DCX-neo.bat`. |
+| **A Windows user name in Cyrillic (or another script): pairing, connecting or a check says it failed although adb did it** | Fixed. With the system locale set to English (*Language for non-Unicode programs*), Windows' `findstr` cannot open a file whose path holds such letters, and DCX-neo keeps its scratch files under your user folder. It now reads them in a way that works with any user name. |
 | **"No authorised device found"** | Enable USB debugging, replug, tap **Allow** on the phone. Check `adb devices` shows `device` (not `unauthorized`). No cable? Press **[W]** for Wireless ADB. |
-| **Stuck in the paginated report view — Q works but 0 does nothing** | Working as designed, now signposted. The paginated view is Windows' own **MORE** pager, and it only understands its own keys: **SPACE** next page, **ENTER** one line, **Q** quit. `0` is a DCX-neo *menu* key, so it means nothing to MORE. Both report screens now spell the keys out before paging **and** put them in the window title, where they stay visible on every page instead of scrolling away. |
-| **CheckSetting / Wake-Lock Audit look frozen while generating** | Partly by design, now visible. The report is ~50 device queries (≈8 s) and ~5 dumps (≈5 s), and batch has no way to accept a keypress mid-run — so the window genuinely can't respond until it finishes. It now says so up front and prints step-by-step progress (`[3/6] display and graphics…`) instead of sitting blank. There is no mid-run abort; close the window if you must. |
-| **DeviceConfig server sync shows "none" / always warns the change didn't apply** | Some builds (EMUI 14 included) implement the setter but not the getter — `get_sync_disabled_for_tests` answers *"Invalid command"*. DCX-neo used to read that as `none`, so the screen showed a mode it had never read, the verifier reported a failure it couldn't know about, and **Backup wrote a restore line for a value it never captured**. It now detects the unreadable case, says so, reports `[NOTE] cannot confirm` instead of a false warning, and skips the key in Backup. |
+| **Stuck in the paginated report view — Q works but 0 does nothing** | By design. The paginated view is Windows' own **MORE** pager, which only knows its own keys: **SPACE** next page, **ENTER** one line, **Q** quit; `0` is a DCX-neo *menu* key. Both report screens spell the keys out before paging and keep them in the window title, visible on every page. |
+| **CheckSetting / Wake-Lock Audit look frozen while generating** | Partly by design. The report is ~50 device queries (≈8 s) and ~5 dumps (≈5 s), and batch cannot take a keypress mid-run, so the window can't respond until it finishes. It says so up front and prints step-by-step progress (`[3/6] display and graphics…`). There is no mid-run abort; close the window if you must. |
+| **DeviceConfig server sync shows "none" / always warns the change didn't apply** | Some builds (EMUI 14 included) implement the setter but not the getter — `get_sync_disabled_for_tests` answers *"Invalid command"*. Older DCX-neo read that as `none`: it showed a mode it never read, reported a failure it couldn't know about, and **Backup wrote a restore line for a value it never captured**. It now says the value is unreadable, reports `[NOTE] cannot confirm` instead of a false warning, and skips the key in Backup. |
 | **Bootloader info waits, then says no phone is in fastboot mode** | Windows has no driver for the bootloader mode; Device Manager shows the phone under *Other devices*. Install Google's USB Driver (Pixel) or the maker's driver. To leave the bootloader, pick *Start* with the volume keys and press power. |
 | **Sideload said exit 0, but the phone shows an error** | In sideload mode recovery reports success to adb whatever the install did. The phone's screen and the build check after the reboot are the result. |
 | **The Undo hub said *Restored N settings, none failed* while a `device_config` value had not stuck** | The count is what the phone accepted. On Android 14+ without root a `device_config` write can be accepted and not kept, so after such a run the hub now says so, as Restore already did. |
-| **Wireless connect says "failed to authenticate" / "connection refused"** | Pair this PC first (Wireless ADB → option 1), or the port went stale — it changes on reboot/re-toggle, so grab it fresh from the Wireless-debugging screen. |
+| **QR code: the phone keeps showing *Pairing*, or DCX-neo never sees it** | Disconnect any VPN (AmneziaVPN's KillSwitch is on by default and blocks the whole home network), press **R** for a new code, then **I** and type the IP from the phone's *Wireless debugging* screen: the lines under the code say whether this PC can reach it. In a virtual machine, **I** or a bridged network adapter. Paired but not connected: type the port from the phone's main *Wireless debugging* screen when DCX-neo asks. |
+| **Wireless connect says "failed to connect to", or ends in (10061) / (10060)** | *failed to connect to* means an Android 11+ phone does not trust this PC. Wireless ADB marks it **pair again**: open *Pair device with pairing code* on the phone and type its number. (10061) or (10060) means nothing answered. The port changes on reboot or re-toggle, and **R** reads it fresh. *failed to authenticate* is the `adb tcpip` case: tap **Allow** on the phone. |
 | **A game looks blurry or wrong after Game Mode** | Gaming → **Game Mode** → **Reset**, then open the game again. |
-| **Something feels broken after tweaking** | **Reboot** — most live tweaks reset on reboot and that clears it. |
+| **Something feels broken after tweaking** | **Shell & Tools → 7 Fix a broken feature** checks for the leftovers a reboot does not clear (Play services or the Play Store disabled, animations at 0, a resolution override, silenced logs, battery limits …) and fixes them with an undo. Live tweaks reset on **Reboot**. |
 | **A tweak "didn't do anything"** | Read the value back via **CheckSetting** (graphics: `dumpsys gfxinfo <pkg> \| findstr Pipeline`). Some keys need root or a newer Android. |
-| **Force Doze "did nothing" / the device stayed awake** | Doze only holds when the phone is **unplugged**, and the adb cable counts as charging. Fixed — *Force* now sends `dumpsys battery unplug` **before** `deviceidle force-idle`, and *Undo* pairs `deviceidle unforce` with `dumpsys battery reset`, matching the documented Android sequence. While forced, the battery UI shows a spoofed *unplugged* state until you pick **Undo**. Both options refuse if no device is attached. Note: some ROMs (e.g. EMUI) run their own power management that can override AOSP doze — if state stays `ACTIVE`, that's the ROM, not DCX-neo. |
+| **Force Doze "did nothing" / the device stayed awake** | Doze only holds when the phone is **unplugged**, and the adb cable counts as charging. *Force* sends `dumpsys battery unplug` **before** `deviceidle force-idle`, and *Undo* pairs `deviceidle unforce` with `dumpsys battery reset`. While forced, the phone stays in doze even when unlocked or charging, and the battery UI shows a spoofed *unplugged* state with the level frozen, until you pick **Undo** or reboot. If Android refuses (`Unable to go deep idle`, as on a ROM with Doze turned off), DCX-neo says so and puts the battery state back at once. Both options refuse if no device is attached. Some ROMs (e.g. EMUI) run their own power management that can override AOSP doze — if state stays `ACTIVE`, that's the ROM, not DCX-neo. |
 | **Most apps crash after enabling ANGLE** | Common on non-Pixel GPUs; **a reboot won't help** (it persists). Gaming → Force ANGLE → **Disable**/**Delete**. |
-| **Name lookups stopped working after setting Private DNS** | Some networks (hotel/captive portals, some corporate Wi-Fi, a few mobile carriers) block outbound DNS-over-TLS, and Android then fails lookups rather than falling back. Gaming → **TCP / DNS / network mode** → **Private DNS** → **Automatic (device default)** puts it straight back. That option exists on its own precisely so you don't have to use **Revert**, which would also drop the TCP hint and network mode. |
+| **Name lookups stopped working after setting Private DNS** | Some networks (hotel/captive portals, some corporate Wi-Fi, a few mobile carriers) block outbound DNS-over-TLS, and Android then fails lookups rather than falling back. Gaming → **TCP / DNS / network mode** → **Private DNS** → **Automatic (device default)** puts it straight back, without **Revert**, which would also drop the TCP hint and network mode. |
 | **Wi-Fi died after TCP / DNS / network mode (old Network Boost)** | Gaming → **TCP / DNS / network mode** → **Revert** (clears any old Wi-Fi keys). |
-| **ART Service printed a wall of text** | Not errors — older versions dumped a line per package. Current builds show a summary of packages optimised and packages with a failure, and only real failures; a few failures are normal. The heading said *"Failed entries (first 15)"* while actually paging through every one of them — the cap is now real, and if there are more it says how many it withheld rather than truncating quietly. |
-| **A Tweaks change wasn't in the undo script / "this change will NOT be recorded"** | The undo script is rewritten in place before each capture, and the old code checked only that the temp file *existed*, not that it had survived — so a failed rewrite could silently replace a populated undo script with an empty one. It now requires the rewrite to still carry its `:dcx_main` label, keeps the original on any doubt, and **says so** when a write won't be undoable. If you see that warning, check `%USERPROFILE%\dcx_backups` isn't blocked by antivirus or Controlled Folder Access. |
-| **"Unknown option: --compile-layouts" / "Unknown command"** | Expected on Android 12+ (removed; gone on 14+ under ART Service). DCX-neo skips it automatically and continues. |
-| **Bootloop / something broke after debloat** | Boot to recovery and **factory reset** restores every removed app (they're never deleted from `/system`). To revert a single app, use **App Mgr → Restore**. |
+| **ART Service printed a wall of text** | Not errors — older versions dumped a line per package. Current builds show a summary of packages optimised and packages with a failure, then only real failures: the first 15, and how many more it withheld. A few failures are normal. |
+| **A Tweaks change wasn't in the undo script / "this change will NOT be recorded"** | Older versions could let a failed in-place rewrite silently empty a populated undo script. A rewrite must now still carry its `:dcx_main` label, and the original is kept on any doubt. DCX-neo **says so** when a write won't be undoable. If you see that warning, check `%USERPROFILE%\dcx_backups` isn't blocked by antivirus or Controlled Folder Access. |
+| **"Unknown option: --compile-layouts" / "Unknown command"** | Expected outside Android 10–13: the option exists only there (it is gone on 14+ under ART Service). DCX-neo skips it automatically and continues. On 10–13 pm always refuses some privileged apps and reports a failure for them; DCX-neo says the step compiled what Android allows and keeps that list. |
+| **Bootloop / something broke after debloat** | Boot to recovery and **factory reset** restores every removed system app (they're never deleted from `/system`). To revert a single one, use **App Mgr → Restore** (Android 8+). |
 | **Volume cap is back after a reboot** | By design, not a bug — Android re-writes `audio_safe_volume_state` to *active* at boot on a capped device, and reads it only while booting. Re-apply it (it takes effect from the next boot), or arm a **Profile** holding it (Settings Tools → 3 → Re-apply after reboot). |
 | **Apply says `wanted X, phone reports Y (adb exit 0)`** | The phone accepted the write and kept its own value. Some skins manage that key themselves. Older DCX-neo counted this as landed. |
 | **Dark theme won't switch** | Some ROMs lock night mode and the service ignores the request **silently**. The readout on the Night screen is the device's own answer — if it doesn't move, the ROM refused. |
@@ -931,6 +1010,7 @@ reads** — they're stored but do nothing. DCX-neo focuses on commands with a **
 | **Want to undo everything** | **Restore** a backup, or run the undo script a Tweaks/Explorer write left in `dcx_backups\`, or reboot for non-persistent changes. |
 | **The SurfaceFlinger Hz profiles, and Auto Setup's SurfaceFlinger step, are gone** | Retired, not broken. They wrote `debug.sf.*` values that SurfaceFlinger reads only when it starts. Without root, the only restart is a reboot, and a reboot clears those values first. So they changed nothing, while saying *Done*. **Optimize → SurfaceFlinger offsets → Remove** still clears values an older DCX-neo set. |
 | **Colours / alignment look wrong** | Use Windows Terminal or a recent `cmd.exe`; very old consoles don't render ANSI colours or box characters. |
+| **In Windows Terminal the logo was drawn over the main menu or Tweaks, or the prompt landed on a menu row** | Fixed. DCX-neo sizes the window to 100×37 only in a classic console window. Windows Terminal ignores that request and keeps the tab's own size, so the resize only made the console behind the tab disagree with what the tab shows. Screens taller than the tab then came out rows off. The main menu now fits Windows Terminal's default 30-row tab whole, so its logo animates there. A screen taller than the tab (Tweaks needs 35 rows) scrolls its top away, and the logo holds still there. To see such screens whole and animated, give the tab more rows (Settings → Startup → Launch size). |
 
 ### Fixed in earlier versions
 
@@ -938,20 +1018,34 @@ Bugs that older DCX-neo builds had, one line each; a file from an old build may 
 
 | Problem | What changed |
 |---|---|
-| **A screen could hang on a PC whose `PATH` puts a Git Bash or MSYS bin folder before `System32`** | Such a `PATH` hands the script GNU `find`, `sort` and `timeout`, and GNU `find` reads the line-count idiom `find /c /v ""` as a search of the `C:` drive and walks it. DCX-neo now puts `%SystemRoot%\System32` first on its own `PATH` at startup (the bundled `adb\` still goes in front of it), for its own process only. |
+| **Backup, Diagnostic Report and Wake-Lock Audit ended DCX on a PC whose short date holds the weekday in parentheses** | Their header pasted `%date%` into a parenthesised block as cmd parsed it, so a `)` in the date ended the block and the window with it, and Backup left a header-only file. The date is now read late, after the block is parsed. |
+| **The cache wipe ran when its input had ended** | `choice` returns 255 when its input ends, and the confirm read anything from 2 up as Yes. Only Y wipes now; Ctrl+C, C and an ended input cancel. |
+| **A restore file stopped at one skipped value and reported 255 failed writes** | A value holding a double quote goes into the file as a comment; one that also held a percent-tilde ended the file there, because cmd expands comment lines too. Percent signs are now doubled in that comment, as in the live lines. |
+| **Old animation folders piled up when `TEMP` ends in a backslash** | `forfiles /p "R:\"` reads the closing quote as escaped and fails quietly. The sweep now runs from inside `TEMP`. |
+| **With no System32 on `PATH`, the first lines printed *not recognized* for `chcp` and `mode`, and the console kept its old code page** | Both run before DCX puts System32 first on its own `PATH`; they now run by their full path. |
+| **A `!NAME!` in a phone's text showed this PC's variable on screen** | The load line under the logo and the brand line of Suggested bloatware copied phone text with delayed expansion on, which expands `!COMPUTERNAME!` to the PC's name. Both now read it with delayed expansion off and show it from a variable, which an expansion does not scan again, in shared routines. |
+| **Restore or Undo dropped a `!` from a value it put back, and still said `[OK]`** | On a PC where cmd's delayed expansion is switched on in the registry (*Command Processor*), the generated file ran with it on. Its files now run with it off, as they were written, and without a cmd *AutoRun*. Old files: add `DisableDelayedExpansion` after `setlocal` on their second line. |
+| **QR pairing always said *The QR code could not be made* for a Windows user named in Cyrillic** | With an English system locale, the C# compiler cannot work in a temp folder outside the ANSI code page. The code is now compiled in a fresh folder under Windows' own Temp, removed afterwards; that also works for a user who is not an administrator. |
+| **Replacing a read-only profile said *Saved*, and a phone that dropped mid-save deleted the profile** | A failed write sets no error in cmd. A save now writes a new file, checks it, and only then replaces the old one; a profile that cannot be replaced is reported, and a failed save leaves the old one as it was. A save stopped by closing the window can leave a `.pf_new_*.tmp` file in the profiles folder; a later save removes it once its date is two days back. |
+| **After about 34 backups, Restore pushed the newest ones off the top of the window** | A classic window holds 37 rows and no scrollback. Restore pages 17 backups at a time and the profile pickers 23, with **M** for more; the numbers stay. |
+| **A profile saved as *Unicode* applied nothing, with no reason given** | Profiles are read through `type`, which turns a file saved as *Unicode* (UTF-16 little-endian) into plain lines; a UTF-8 BOM in front of the first line is passed over. A file still unreadable, such as *Unicode big endian*, says to save it as UTF-8 or ANSI. |
+| **Opening Logcat capture could drop every adb connection** | It stops a recording a closed window left running. Windows reuses process numbers, so the number in the leftover file could belong to the adb server by then. Only a process that started before that file was written is stopped now. |
+| **A typed address like `192.168.1.010:5555` was passed to adb** | Windows reads `010` as octal 8, and adb could not resolve it. The hub takes plain decimal octets from 0 to 255, as sincript does, and says it did not understand anything else. |
+| **The logo kept glitching after Ctrl+C at a menu in a window kept open** | The round now ends once *Terminate batch job (Y/N)?* is answered. The hidden PowerShell ends within five minutes, and a later start removes the folder it leaves once it is dated before today. |
+| **A screen could hang on a PC whose `PATH` puts a Git Bash or MSYS bin folder before `System32`** | Such a `PATH` hands the script GNU `find`, `sort` and `timeout`. GNU `find` reads the line-count idiom `find /c /v ""` as a search of the `C:` drive and walks it. DCX-neo now puts `%SystemRoot%\System32` first on its own `PATH` at startup, for its own process only. The bundled `adb\` still goes in front of `System32`. |
 | **"ADB not found" even though `adb\` is right there next to `DCX-neo.bat`** | DCX-neo put the bundled `adb\` on `PATH` instead of trusting the current directory, which hardened images (`NoDefaultCurrentDirectoryInExePath=1`) do not search. |
-| **"ADB not found", or the wrong adb, when DCX-neo's folder name holds a `!`** | Its own folder, `%CD%` and `%PATH%` are captured before delayed expansion goes on and read late; a folder holding `;` goes on `PATH` in quotes. Backups embed the adb path intact. |
-| **A backup or undo `.bat` stops at once with *The syntax of the command is incorrect.*** | A `%` in DCX-neo's folder name is doubled when the adb path is written into the file; an `&` no longer splits its *Using adb:* line. Old files: double each `%` on the `set "ADB=…"` line. |
-| **A backup or undo `.bat` says *This file was taken from device …, which is not attached* — and lists that device as attached right under it** | The device check's `for /f` lost the adb path's quotes in its second cmd; the line now carries them twice and reads `ADB` from the environment. Still open: a `!` in the path on a PC with delayed expansion on by default. |
-| **Backup ends in *Backup FAILED*, or Undo, Snapshots, Profiles, CheckSetting or the Restore preview go wrong, when the Windows user name holds a `!`, `%`, `^`, `&` or `)`** | The profile folders are captured once before delayed expansion and read late everywhere; files go to routines by variable name; child cmds read paths from their own environment. The folders did not move. |
-| **Two DCX-neo windows (two phones): Debloat listed the other phone's apps and sent their removal to this one; the Restore preview or report Diff showed the other phone** | Each window keeps its scratch files in its own `%TEMP%\dcx_<number>` folder (removed by Exit); Diff remembers the last report per phone. |
+| **"ADB not found", or the wrong adb, when DCX-neo's folder name holds a `!`** | Its own folder, `%CD%` and `%PATH%` are captured before delayed expansion goes on and read late. A folder holding `;` goes on `PATH` in quotes. Backups embed the adb path intact. |
+| **A backup or undo `.bat` stops at once with *The syntax of the command is incorrect.*** | A `%` in DCX-neo's folder name is doubled when the adb path is written into the file. An `&` no longer splits its *Using adb:* line. Old files: double each `%` on the `set "ADB=…"` line. |
+| **A backup or undo `.bat` says *This file was taken from device …, which is not attached* — and lists that device as attached right under it** | The device check's `for /f` lost the adb path's quotes in its second cmd. The line now carries them twice and reads `ADB` from the environment. Still open: a `!` in the path on a PC with delayed expansion on by default. |
+| **Backup ends in *Backup FAILED*, or Undo, Snapshots, Profiles, CheckSetting or the Restore preview go wrong, when the Windows user name holds a `!`, `%`, `^`, `&` or `)`** | The profile folders are captured once before delayed expansion and read late everywhere. Files go to routines by variable name, and child cmds read paths from their own environment. The folders did not move. |
+| **Two DCX-neo windows (two phones): Debloat listed the other phone's apps and sent their removal to this one; the Restore preview or report Diff showed the other phone** | Each window keeps its scratch files in its own `%TEMP%\dcx_<number>` folder, removed by Exit. Diff remembers the last report per phone. |
 | **CheckSetting / Wake-Lock Audit ignored keypresses and had no way out** | Both report menus re-ask in place like every other menu and take **0** or **Q** as Back. |
 | **"Clear"/"Remove"/"On" said it worked but the property was still set** | `setprop KEY ""` clears nothing (cmd strips the quotes); the four affected features send `''`. |
 | **DCX-neo closed by itself right after detecting the device — the main menu never appeared** | The script fell through into `:pick_device` a second time, whose `exit /b` ended it; one `goto` fixed it. |
 | **Enable over USB said *You can unplug the cable now* when the Wi-Fi connect had failed** | `adb connect` exits 0 either way; DCX-neo now reads adb's own *connected to* line. |
 | **Back to USB said *Done* while the phone stayed on Wi-Fi** | `adb usb` exits 0 whenever the phone answers; DCX-neo now checks `adb devices` afterwards and says when a Wi-Fi connection is still listed. |
 | **A step said it worked although the phone had stopped answering** | Background dexopt, *GMS on* and the settings deletes now need the phone's own answer before they count. |
-| **On Android 6 and older, a change showed `[+]` for a command the phone does not have** | Those versions report exit 0 for everything; such steps are marked *not confirmed*, and two screens say which Android they need. |
+| **On Android 6 and older, a change showed `[+]` for a command the phone does not have** | Those versions report exit 0 for everything. Such steps are marked *not confirmed*, and two screens say which Android they need. |
 | **A Display Scaler width or density with a stray `^` closed DCX-neo** | The digit check ran through a pipe that dropped the caret; it is pipe-free now and refuses it. |
 | **The header said *via USB* for a phone on Wi-Fi** | A self-reconnecting phone is named `adb-<serial>-<id>._adb-tls-connect._tcp`; the header, the picker and Power Saver recognise both forms. |
 | **Restore refused a backup of this very phone, saying it came from another device** | Backups record the phone's own serial (`ro.serialno`), not only the adb connection name, so USB and Wi-Fi backups are interchangeable. |
@@ -959,12 +1053,12 @@ Bugs that older DCX-neo builds had, one line each; a file from an old build may 
 | **Auto Setup said *Done 5/5* and posted *Auto Setup Is Complete* whatever happened** | Every step is checked and counted; the notification is posted only when nothing failed. |
 | **Running the session undo after switching phones touched the wrong phone** | Each phone or connection has its own undo file; a key that got no answer at first is captured at its next write. |
 | **Hibernate App removed the app's pinned shortcuts and its battery exemption for good** | It asks before clearing shortcuts and records the app's background app-ops and battery exemption in the session undo first. |
-| **Per-app Heavy or Hibernate App said *Undo can put it back*, and Undo restored nothing** | The capture helper wrote into App check's folder, which did not exist elsewhere; it now has its own folder and marks a value only once it has it. |
+| **Per-app Heavy or Hibernate App said *Undo can put it back*, and Undo restored nothing** | The capture helper wrote into App check's folder, which did not exist elsewhere. It now has its own folder and marks a value only once it has it. |
 | **An app's background mode or the DeviceConfig sync mode was missing from the session undo after a Wi-Fi hiccup** | An unanswered read is unmarked, so the next change records it. |
 | **Set App To Stock left the app at `unrestricted`, with restart backoff off** | Stock writes Android's default `adaptive_bucket` and turns restart backoff back on. |
 | **Network mode *LTE only* still allowed 3G, and *5G preferred* had no 5G** | They write Android's own 11 and 26, and network-mode and Private DNS changes go to the session undo first. |
 | **A custom Private DNS hostname with a stray `"` ended in *The syntax of the command is incorrect.*** | A hostname or package name holding a quote is refused. |
-| **Performance Off deleted values with no way back, and On made Doze start sooner** | Off records each deleted key first and reads its deletes back; On records its nine keys and no longer writes a 5-minute `inactive_to`. |
+| **Performance Off deleted values with no way back, and On made Doze start sooner** | Off records each deleted key first and reads its deletes back. On records its nine keys and no longer writes a 5-minute `inactive_to`. |
 | **Per-app Medium and Unrestrict always ended in `[WARN]` before Android 14** | The restriction-level step needs Android 14 and is skipped below it, with a note. |
 | **fstrim, the Doze system list and *Log for user apps* reported success they had not checked** | fstrim's result is counted, each Doze removal counts only when the phone took it, and *Log for user apps* names its Android 11 requirement. |
 | **A typed value or key ending in `^` was cut short or merged with the next line** | Values and keys holding a `^` are refused; a profile line holding one is skipped. |
@@ -973,10 +1067,10 @@ Bugs that older DCX-neo builds had, one line each; a file from an old build may 
 | **Freeform windows → 6 rebooted the phone at once** | It asks first, like every other reboot. |
 | **Background dexopt counted more packages than it optimised** | ART prints one line per dex file; the counts are per package now. |
 | **The DeviceConfig sync verdict vanished at once** | The screen waits for a key before it redraws. |
-| **After Exit the console showed broken letters, the phone was told a restart undoes everything, or `%TEMP%\dcx_<number>` stayed** | Exit puts the code page back and removes its scratch files; the notification says most settings stay after a restart. |
+| **After Exit the console showed broken letters, the phone was told a restart undoes everything, or `%TEMP%\dcx_<number>` stayed** | Exit puts the code page back and removes its scratch files. The notification says most settings stay after a restart. |
 | **The header uptime read `3:45, 0 users,` or `12 min, 0`** | It reads `/proc/uptime` instead of `uptime`'s wording. |
-| **A screen said a package was not installed, or *None of this group's packages are installed*, after the phone dropped** | Every installed-check asks for a list that ends with a marker line; without it the phone did not answer, which is said and counted. |
-| **Settings explorer showed `null` for a key, or an empty table, when the phone had stopped answering** | An empty read is reported as no answer, nothing is written, and the icon editor and tile remover refuse a list they could not read. |
+| **A screen said a package was not installed, or *None of this group's packages are installed*, after the phone dropped** | Every installed-check asks for a list that ends with a marker line. A missing marker means the phone did not answer, which is reported and counted. |
+| **Settings explorer showed `null` for a key, or an empty table, when the phone had stopped answering** | An empty read is reported as no answer and nothing is written. The icon editor and tile remover refuse a list they could not read. |
 | **Game Mode on Android 12 closed the game with no warning** | Android 12's render-scale command closes the app; **Set** and **Reset** ask first there too. |
 | **The game performance monitor's stop-time errors vanished, and *no frames* blamed the game** | The errors wait for a key, and a lost phone is named first. |
 | **Aggressive saver On or Off lost a battery list you had set** | `battery_saver_constants`, `battery_tip_constants` and the two flags go to the session undo first. |
@@ -995,15 +1089,15 @@ Bugs that older DCX-neo builds had, one line each; a file from an old build may 
 | **Clear Last Used / Log for user apps took ~30 seconds** | The per-package loops run inside one device shell session. |
 | **App Manager → List installed packages showed an old list** | Invalid input re-asks, the file is cleared before each dump, and an empty result says so. |
 | **DCX-neo said a package was installed when it wasn't (or acted on the wrong one)** | All ten installed-checks match the whole line after `find /v ""` normalises adb's LF-only output. |
-| **Back from Clear Cache landed in the wrong menu** | Each screen returns to the one it came from. |
+| **Back from Clear Cache landed in the wrong menu** | Each screen's Back returns to the one it came from; a finished trim or wipe goes to Optimize Android. |
 | **A backup restored a shortened value** | The capture helpers read with delayed expansion off, so a `!` survives. Re-run **Backup** for a clean file. |
 | **Logs On didn't fully undo Logs Off** | `persist.debug.trace_layouts` is reverted, and Logs Off no longer deletes `gpu_debug_layers`. |
 | **A value with `&` or `\|` was accepted by a prompt that should have rejected it** | The charset checks are pipe-free (`for /f "delims=…"`), and every prompt runs `:_tw_safechk` first. |
-| **The device line was cut short, or an error followed the model, brand or CPU load** | Phone text is read late (`!…!`) and with delayed expansion off where it goes back to the phone; digits are checked before use; the pipes that re-parsed it are gone. |
+| **The device line was cut short, or an error followed the model, brand or CPU load** | Phone text is read late (`!…!`), and with delayed expansion off where it goes back to the phone. Digits are checked before use, and the pipes that re-parsed it are gone. |
 | **A screen said *Done* or *Applied*, but nothing had changed** | Every write on those screens is read back or counted by adb's exit code, and ends in `[OK]` or a `[WARN]` naming what failed. |
 | **A backup or undo `.bat` opened by double-click restored garbage into a setting with Cyrillic or other non-ASCII letters, or said *adb.exe not found* when DCX-neo sits in such a folder** | Generated files switch to UTF-8 on their second line and put the code page back at the end. Old files: run them from **Restore**, or add `chcp 65001 >nul` as the second line. |
 | **A diff showed broken letters, like `Теле�?он`** | The diffs no longer use `fc`; they list the lines only in each file, read and written as UTF-8. |
-| **Kill all stopped my keyboard, launcher or accessibility service — or an alarm did not ring** | It skips the keyboard, the launcher, the accessibility services and the default dialer and SMS app, lists what it will stop, and does nothing without **Y**. |
+| **Kill all stopped my keyboard, launcher or accessibility service — or an alarm did not ring** | It skips the keyboard, the launcher, the accessibility services and the default dialer and SMS app. It lists what it will stop and does nothing without **Y**. |
 | **DCX-neo used a whole CPU core and never ended when it was started with its input redirected** | Empty answers in a row are counted; at 100 it says the input looks closed and stops. |
 | **Benchmark storage numbers were far too fast** | The write is flushed and the read no longer comes from RAM (see [Benchmark](#benchmark)). |
 | **UI size "100 %" doubled the UI after a resolution preset** | It applies the density it shows. |
@@ -1011,7 +1105,7 @@ Bugs that older DCX-neo builds had, one line each; a file from an old build may 
 | **Backup/undo `.bat` flashes and closes / says `Add was unexpected at this time.`** | Help text uses `[1]`/`[2]`/`[3]`, helpers sit before `:dcx_main`, and the file always pauses unless `/nopause`. |
 | **Running undo/restore from DCX-neo closed the whole DCX-neo window** | Those scripts run through `cmd /c … /nopause`. |
 | **Standalone backup/undo can’t find adb / restores nothing** | Scripts embed DCX-neo's `adb.exe` path and print `[ERROR]` and wait when adb is missing. |
-| **Every command says `more than one device/emulator`** | DCX-neo sets `ANDROID_SERIAL` to the device you pick, on startup and after any Wireless-ADB change (**Wireless ADB → [7]** re-picks). |
+| **Every command says `more than one device/emulator`** | DCX-neo sets `ANDROID_SERIAL` to the device you pick on startup; in **Wireless ADB** a phone's number makes it the one in use. |
 
 ---
 
